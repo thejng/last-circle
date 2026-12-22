@@ -9,7 +9,12 @@ const store = {
 const COLOR = { hider: '#6fe3b1', seeker: '#e6f94f', out: '#b9b9b9' };
 
 let ws, state = null, skew = 0, retry = 0, replaced = false;
-let token = store.get('hs-token');
+// Each tab remembers its own player. A new tab falls back to the last one used on this phone.
+const tab = {
+  get() { try { return sessionStorage.getItem('hs-token'); } catch { return null; } },
+  set(v) { try { v == null ? sessionStorage.removeItem('hs-token') : sessionStorage.setItem('hs-token', v); } catch { /* private mode */ } },
+};
+let token = tab.get() || store.get('hs-token');
 const serverNow = () => Date.now() + skew;
 
 // ---- connection ----
@@ -24,7 +29,8 @@ function connect() {
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
     if (m.type === 'state') { skew = m.state.now - Date.now(); state = m.state; render(); }
-    if (m.type === 'joined') { token = m.token; store.set('hs-token', token); startGps(); if (lastFix) sendFix(); }
+    if (m.type === 'chat') renderChat(m.messages);
+    if (m.type === 'joined') { token = m.token; tab.set(token); store.set('hs-token', token); startGps(); if (lastFix) sendFix(); }
     if (m.type === 'left') { goHome(); if (m.notice) toast(m.notice); }
     if (m.type === 'replaced') { replaced = true; state = null; screen('home'); toast('This game is open in another tab.'); }
     if (m.type === 'error') toast(m.text);
@@ -204,9 +210,11 @@ function screen(name) {
   return true;
 }
 function goHome() {
-  token = null; state = null; store.set('hs-token', null);
+  if (store.get('hs-token') === token) store.set('hs-token', null);
+  token = null; state = null; tab.set(null);
   document.body.className = '';
-  stopGps(); lock?.release(); feedSeen = 0; lobbyKey = null;
+  stopGps(); lock?.release(); feedSeen = 0; chatSeen = 0; chatTeam = null; lobbyKey = null;
+  $('chat').hidden = true;
   screen('home');
 }
 function list(ul, rows) {
@@ -238,6 +246,7 @@ function render() {
 }
 function renderLobby(s, host) {
   screen('lobby');
+  chatTeam = null;
   document.body.className = '';
   feedSeen = 0;
   text($('code'), s.code);
@@ -303,6 +312,7 @@ function renderGame(s, host) {
     name: p.name, note: p.status === 'out' ? `Out, ${p.reason}` : (p.role === 'seeker' ? 'Seeker' : 'Hider') + (p.connected ? '' : ', offline'), wait: !p.connected && p.status !== 'out',
   })));
   document.documentElement.style.setProperty('--bottom', `${$('bottom').offsetHeight}px`);
+  setTeam(s);
   drawZone(zone); drawPins(s); drawWayBack(s); feed(s); clock();
   if (fresh) map.invalidateSize();
   if (fresh || zone.stage !== was.stage) fitZone(); // zoom in as the zone gets smaller
@@ -328,23 +338,166 @@ function renderOver(s, host) {
   $('panel').hidden = true;
   text($('winner'), s.result.winner === 'hiders' ? 'Hiders win' : s.result.winner === 'seekers' ? 'Seekers win' : 'Game over');
   text($('why'), s.result.why);
-  list($('results'), s.players.map((p) => ({
-    name: p.name,
-    note: [p.startRole === 'seeker' ? 'Seeker' : p.reason ? `Hider, ${p.reason}` : s.result.winner === 'hiders' ? 'Hider, survived' : 'Hider',
-      p.startRole === 'seeker' && p.reason, p.catches && `${p.catches} caught`].filter(Boolean).join(', '),
-  })));
+  if (fresh) {
+    $('chat').hidden = true;
+    renderAwards(s);
+    $('results').replaceChildren(...ranked(s).map((p) => {
+      const li = document.createElement('li');
+      if (p.id === s.you.id) li.className = 'me';
+      const cell = (cls, main, small) => {
+        const el = Object.assign(document.createElement('span'), { className: cls, textContent: main });
+        el.append(Object.assign(document.createElement('small'), { textContent: small }));
+        return el;
+      };
+      li.append(cell('n', p.name, outcome(p, s)), cell('s', headline(p), `${metres(p.stats.walked)} walked`));
+      return li;
+    }));
+  }
   show($('again'), host);
   text($('againnote'), host ? '' : 'The host can start another round.');
   if (fresh && was.phase) buzz([523, 659, 784, 1046], [300, 100, 300, 100, 600]);
+}
+// ---- match results ----
+const metres = (m) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
+function outcome(p, s) {
+  const how = p.reason ? `, ${p.reason}` : p.startRole === 'hider' && s.result.winner === 'hiders' ? ', survived' : '';
+  return (p.startRole === 'seeker' ? 'Seeker' : 'Hider') + how;
+}
+function headline(p) {
+  const caught = `${p.catches} caught`;
+  if (p.startRole === 'seeker') return caught;
+  return `${mmss(p.stats.hid)} hidden${p.catches ? `, ${caught}` : ''}`;
+}
+// Winning side first; hiders by time hidden, seekers by catches.
+function ranked(s) {
+  const first = s.result.winner === 'seekers' ? 'seeker' : 'hider';
+  return [...s.players].sort((a, b) => (b.startRole === first) - (a.startRole === first) ||
+    (b.stats.hid ?? 0) - (a.stats.hid ?? 0) || b.catches - a.catches);
+}
+function awards(s) {
+  const top = (label, value, show) => {
+    const best = Math.max(0, ...s.players.map(value));
+    const names = s.players.filter((p) => best > 0 && value(p) === best).map((p) => p.name);
+    return names.length && names.length < 4 ? { label, text: `${joinNames(names)}, ${show(best)}` } : null;
+  };
+  return [
+    top('Hid the longest', (p) => p.stats.hid ?? 0, (v) => mmss(v)),
+    top('Most catches', (p) => p.catches, (v) => String(v)),
+    top('Walked the most', (p) => p.stats.walked, metres),
+  ].filter(Boolean);
+}
+function renderAwards(s) {
+  $('awards').replaceChildren(...awards(s).map((a) => {
+    const div = document.createElement('div');
+    div.append(Object.assign(document.createElement('span'), { textContent: a.label }), Object.assign(document.createElement('strong'), { textContent: a.text }));
+    return div;
+  }));
+}
+// The card has names and scores only, never places.
+function drawCard(s) {
+  const c = document.createElement('canvas'), W = 1080, H = 1440, x = c.getContext('2d');
+  c.width = W; c.height = H;
+  const font = (w, px) => { x.font = `${w} ${px}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`; };
+  const fit = (t, max) => { if (x.measureText(t).width <= max) return t; while (t && x.measureText(`${t}…`).width > max) t = t.slice(0, -1); return `${t}…`; };
+  x.fillStyle = '#13231d'; x.fillRect(0, 0, W, H);
+  x.strokeStyle = '#ff4a3d'; x.lineWidth = 26; x.beginPath(); x.arc(W - 20, 40, 230, 0, 7); x.stroke();
+  x.fillStyle = '#f3f7f2'; font(800, 128); x.fillText($('winner').textContent, 72, 210);
+  x.fillStyle = '#b7cbc1'; font(500, 40); x.fillText(fit(s.result.why, 700), 72, 280);
+  let y = 370;
+  for (const a of awards(s)) {
+    x.fillStyle = '#b7cbc1'; font(500, 36); x.fillText(a.label, 72, y);
+    x.fillStyle = '#e6f94f'; font(700, 42); x.textAlign = 'right'; x.fillText(fit(a.text, 560), W - 72, y); x.textAlign = 'left';
+    y += 68;
+  }
+  y += 40;
+  const rows = ranked(s), shown = rows.slice(0, rows.length > 7 ? 6 : 7);
+  for (const p of shown) {
+    x.fillStyle = '#2b473b'; x.fillRect(72, y - 54, W - 144, 2);
+    x.fillStyle = p.id === s.you.id ? '#e6f94f' : '#f3f7f2'; font(700, 42); x.fillText(fit(p.name, 420), 72, y);
+    x.fillStyle = '#b7cbc1'; font(400, 30); x.fillText(fit(outcome(p, s), 520), 72, y + 38);
+    x.textAlign = 'right';
+    x.fillStyle = '#f3f7f2'; font(600, 36); x.fillText(headline(p), W - 72, y);
+    x.fillStyle = '#b7cbc1'; font(400, 30); x.fillText(`${metres(p.stats.walked)} walked`, W - 72, y + 38);
+    x.textAlign = 'left';
+    y += 108;
+  }
+  x.fillStyle = '#b7cbc1'; font(500, 32);
+  if (rows.length > shown.length) x.fillText(`and ${rows.length - shown.length} more`, 72, y);
+  x.fillText(`Hide and Seek, ${location.host}`, 72, H - 56);
+  return c;
+}
+$('sharecard').onclick = () => drawCard(state).toBlob(async (blob) => {
+  const file = new File([blob], 'hide-and-seek-results.png', { type: 'image/png' });
+  try {
+    if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file] });
+  } catch (e) { if (e.name === 'AbortError') return; }
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: file.name });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  toast('Results picture saved.');
+}, 'image/png');
+
+// ---- team chat ----
+const QUICK = {
+  seeker: ['I see one', 'Come to me', 'Nobody here', 'Split up', 'Watch the edge'],
+  hider: ['Seeker near me', 'I’m safe', 'Moving now', 'Stay quiet', 'Zone is shrinking'],
+  out: ['Nice hiding', 'So close', 'Good game'],
+};
+let chatSeen = 0, unread = 0, chatTeam = null;
+const teamOf = (s) => (s.you.status === 'out' ? 'out' : s.you.role);
+function renderChat(messages) {
+  const atEnd = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 40;
+  $('messages').replaceChildren(...messages.map((m) => {
+    const div = document.createElement('div');
+    if (m.from === state?.you.id) div.className = 'mine';
+    else div.append(Object.assign(document.createElement('b'), { textContent: m.name }));
+    div.append(m.text);
+    return div;
+  }));
+  if (!messages.length) $('messages').append(Object.assign(document.createElement('p'), { textContent: 'No messages yet.' }));
+  if (atEnd) $('messages').scrollTop = 1e6;
+  const fresh = messages.filter((m) => m.id > chatSeen && m.from !== state?.you.id);
+  chatSeen = Math.max(chatSeen, ...messages.map((m) => m.id));
+  if (!fresh.length || !$('chat').hidden) return;
+  unread += fresh.length;
+  for (const m of fresh.slice(-3)) note(`${m.name}: ${m.text}`);
+  navigator.vibrate?.(120); // no sound: it would give a hider away
+  chatButton();
+}
+function chatButton() {
+  text($('openchat'), unread ? `Team chat (${unread})` : 'Team chat');
+  $('openchat').classList.toggle('unread', unread > 0);
+}
+function setTeam(s) {
+  const team = teamOf(s);
+  if (team === chatTeam) return;
+  chatTeam = team; unread = 0; chatButton();
+  text($('chattitle'), { seeker: 'Seekers only', hider: 'Hiders only', out: 'Players who are out' }[team]);
+  $('quick').replaceChildren(...QUICK[team].map((t) => {
+    const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t });
+    b.onclick = () => send({ type: 'say', text: t });
+    return b;
+  }));
+}
+$('openchat').onclick = () => { unread = 0; chatButton(); $('chat').hidden = false; $('messages').scrollTop = 1e6; };
+$('closechat').onclick = () => { $('chat').hidden = true; };
+$('chatform').onsubmit = (e) => {
+  e.preventDefault();
+  const t = $('chatin').value.trim();
+  if (t && send({ type: 'say', text: t })) $('chatin').value = '';
+};
+
+function note(s) {
+  const el = Object.assign(document.createElement('div'), { textContent: s });
+  $('feed').append(el);
+  while ($('feed').children.length > 3) $('feed').firstChild.remove();
+  setTimeout(() => el.remove(), 7000);
 }
 function feed(s) {
   for (const e of s.events) {
     if (e.id <= feedSeen) continue;
     feedSeen = e.id;
-    const el = Object.assign(document.createElement('div'), { textContent: e.text });
-    $('feed').append(el);
-    while ($('feed').children.length > 3) $('feed').firstChild.remove();
-    setTimeout(() => el.remove(), 7000);
+    note(e.text);
   }
 }
 let lastBeep = null, lastTick = null;

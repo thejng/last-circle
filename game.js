@@ -44,8 +44,8 @@ function offset(p, metres, angle) {
 function autoSeekers(n) { return n < 4 ? 1 : Math.floor(n / 4) + 1; }
 // Give players the benefit of GPS error, up to 20 m.
 function outside(loc, zone) { return distance(loc, zone) - Math.min(loc.acc, 20) > zone.r; }
-function cleanName(s) {
-  return String(s ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, 16);
+function cleanText(s, max) {
+  return String(s ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, max);
 }
 
 class GameError extends Error {}
@@ -60,6 +60,8 @@ class Room {
     this.hostId = null;
     this.events = [];
     this.eventId = 0;
+    this.chat = [];
+    this.chatId = 0;
     this.touchedAt = now;
   }
 
@@ -67,7 +69,7 @@ class Room {
   addPlayer(name, now) {
     if (this.phase !== 'lobby') throw new GameError('That game has already started.');
     if (this.players.length >= MAX_PLAYERS) throw new GameError(`That room is full (${MAX_PLAYERS} players).`);
-    name = cleanName(name);
+    name = cleanText(name, 16);
     if (!name) throw new GameError('Enter your name first.');
     let unique = name;
     for (let i = 2; this.players.some((p) => p.name.toLowerCase() === unique.toLowerCase()); i++) unique = `${name} ${i}`;
@@ -113,7 +115,19 @@ class Room {
 
   setLocation(p, { lat, lng, acc }, now) {
     if (![lat, lng, acc].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || acc < 0) return;
+    const before = p.loc;
     p.loc = { lat, lng, acc, at: now };
+    if (this.playing && p.status === 'active') this.addWalk(p, before);
+  }
+  // Only count a move once it is bigger than the GPS error, so standing still adds nothing.
+  // Anything much faster than 10 m/s is a GPS jump or a vehicle, so start again from there.
+  addWalk(p, before) {
+    const jumped = before && distance(before, p.loc) > Math.max(15, ((p.loc.at - before.at) / 1000) * 10);
+    if (!p.walkFrom || jumped) { p.walkFrom = p.loc; return; }
+    const d = distance(p.walkFrom, p.loc);
+    if (d <= Math.max(8, p.loc.acc)) return;
+    p.walked += d;
+    p.walkFrom = p.loc;
   }
 
   // ---- settings and start ----
@@ -160,6 +174,7 @@ class Room {
       Object.assign(q, {
         role: i < count ? 'seeker' : 'hider', startRole: i < count ? 'seeker' : 'hider', status: 'active',
         code, outsideSince: null, catch: null, deniedUntil: 0, wrongCodes: [], reason: null, catches: 0,
+        walked: 0, walkFrom: null, hidUntil: null, teamSince: now, saidAt: [],
       });
     });
 
@@ -174,6 +189,7 @@ class Room {
     }
     this.result = null;
     this.events = [];
+    this.chat = [];
     this.phase = 'hiding';
     this.seekAt = now + s.hideSec * 1000;
     this.endAt = this.seekAt + (s.shrinks * (s.holdSec + s.shrinkSec) + s.holdSec) * 1000;
@@ -261,6 +277,8 @@ class Room {
   caught(h, seeker, now) {
     h.catch = null;
     h.outsideSince = null;
+    h.hidUntil = now;
+    h.teamSince = now;
     if (seeker) seeker.catches++;
     const by = seeker ? ` by ${seeker.name}` : '';
     if (this.settings.mode === 'convert') {
@@ -276,10 +294,33 @@ class Room {
   }
   knockOut(p, now, reason) {
     p.status = 'out';
+    if (p.role === 'hider') p.hidUntil = now;
+    p.teamSince = now;
     p.reason = reason;
     p.catch = null;
     p.outsideSince = null;
     this.log(now, `${p.name} is out: ${reason}`);
+  }
+
+  // ---- team chat ----
+  // Hiders, seekers and players who are out each have their own. Someone who is out can
+  // see the whole map, so they must not be able to message anyone still playing.
+  team(p) { return p.status === 'out' ? 'out' : p.role; }
+  say(p, text, now) {
+    if (!this.playing) throw new GameError('Team chat opens when the game starts.');
+    text = cleanText(text, 120);
+    if (!text) return;
+    p.saidAt = p.saidAt.filter((t) => now - t < 10_000);
+    if (p.saidAt.length >= 5) throw new GameError('Too many messages. Wait a few seconds.');
+    p.saidAt.push(now);
+    this.chat.push({ id: ++this.chatId, at: now, team: this.team(p), from: p.id, name: p.name, text });
+    if (this.chat.length > 200) this.chat.shift();
+  }
+  // Only messages sent since this player joined the team they are on now.
+  chatFor(p) {
+    if (!this.playing) return [];
+    return this.chat.filter((m) => m.team === this.team(p) && m.at >= p.teamSince).slice(-40)
+      .map(({ id, from, name, text }) => ({ id, from, name, text }));
   }
 
   // ---- time ----
@@ -312,9 +353,9 @@ class Room {
     else if (!this.active('seeker').length) this.finish(now, 'hiders', 'No seekers are left.');
   }
   finish(now, winner, why) {
-    this.result = { winner, why, survivors: winner === 'hiders' ? this.active('hider').map((p) => p.name) : [] };
+    this.result = { winner, why, survivors: winner === 'hiders' ? this.active('hider').map((p) => p.name) : [], length: now - this.seekAt };
     this.phase = 'ended';
-    for (const p of this.players) { p.catch = null; p.outsideSince = null; }
+    for (const p of this.players) { p.catch = null; p.outsideSince = null; p.hidUntil ??= now; }
     this.log(now, why);
   }
   end(p, now) {
@@ -357,6 +398,9 @@ class Room {
       players: this.players.map((p) => ({
         id: p.id, name: p.name, connected: p.connected, role: p.role, startRole: p.startRole ?? null,
         status: p.status, reason: p.reason, catches: p.catches,
+        stats: this.phase !== 'ended' ? null : {
+          walked: Math.round(p.walked), hid: p.startRole === 'hider' ? Math.max(0, p.hidUntil - this.seekAt) : null,
+        },
         gps: !!p.loc && now - p.loc.at < 60_000,
         away: this.phase === 'lobby' && !!p.loc && outside(p.loc, { ...this.settings.center, r: this.settings.startWidth / 2 }),
         loc: p.loc && sees(p) ? { lat: p.loc.lat, lng: p.loc.lng, acc: p.loc.acc } : null,

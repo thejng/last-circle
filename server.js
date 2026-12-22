@@ -55,7 +55,11 @@ function push(room) {
   const now = Date.now();
   for (const p of room.players) {
     const seat = seats.get(p.token);
-    if (seat?.ws) send(seat.ws, { type: 'state', state: room.view(p, now) });
+    if (!seat?.ws) continue;
+    send(seat.ws, { type: 'state', state: room.view(p, now) });
+    // Chat goes out only when it changes, to save mobile data.
+    const messages = room.chatFor(p), key = `${room.playing && room.team(p)}|${messages.at(-1)?.id ?? 0}`;
+    if (seat.ws.chatKey !== key) { seat.ws.chatKey = key; send(seat.ws, { type: 'chat', messages }); }
   }
 }
 function sit(ws, room, player) {
@@ -106,6 +110,7 @@ const seated = {
   code: (r, p, m, now) => r.catchByCode(p, m.code, now),
   kick: (r, p, m, now) => { const q = r.kick(p, m.id, now); if (q && q !== p) dropSeat(q, 'The host removed you from the room.'); },
   leave: (r, p, m, now) => { r.leave(p, now); dropSeat(p); },
+  say: (r, p, m, now) => r.say(p, m.text, now),
   end: (r, p, m, now) => r.end(p, now),
   again: (r, p, m, now) => r.again(p, now),
 };

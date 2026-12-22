@@ -182,3 +182,49 @@ test('host rules: only the host changes things, places outside Delhi are refused
   assert.throws(() => room.updateSettings(ps[0], { center: { lat: 19, lng: 72.8 } }), /Delhi/);
   room.leave(ps[0], S); assert.equal(room.hostId, ps[1].id);
 });
+
+test('team chat stays inside each team, and players who are out cannot reach anyone playing', () => {
+  const { room, seekers: [s, s2], hiders: [h, h2] } = setup(5, { mode: 'out' });
+  const got = (p) => room.chatFor(p).map((m) => m.text);
+  room.say(s, 'check the library', S);
+  room.say(h, 'seeker near me', S);
+  assert.deepEqual(got(s2), ['check the library']); assert.deepEqual(got(h2), ['seeker near me']);
+  run(room, 0, 91 * S);
+  room.catchByCode(s, h.code, 91 * S);
+  room.say(h, 'they are by the gate', 92 * S);
+  assert.deepEqual(got(h), ['they are by the gate']);
+  assert.deepEqual(got(h2), ['seeker near me']); assert.deepEqual(got(s), ['check the library']);
+  assert.ok(!JSON.stringify(room.view(s, 92 * S)).includes('seeker near me'));
+});
+
+test('a caught hider who becomes a seeker does not see older seeker messages', () => {
+  const { room, seekers: [s], hiders: [h] } = setup();
+  run(room, 0, 91 * S);
+  room.say(s, 'old plan', 90 * S);
+  room.catchByCode(s, h.code, 91 * S);
+  room.say(s, 'welcome', 92 * S);
+  assert.deepEqual(room.chatFor(h).map((m) => m.text), ['welcome']);
+});
+
+test('chat is limited to 5 messages in 10 seconds and closed outside a game', () => {
+  const { room, ps } = setup();
+  for (let i = 0; i < 5; i++) room.say(ps[0], `m${i}`, S);
+  assert.throws(() => room.say(ps[0], 'more', 2 * S), /Too many/);
+  room.say(ps[0], 'later', 12 * S);
+  room.end(ps[0], 13 * S);
+  assert.throws(() => room.say(ps[0], 'x', 14 * S), /opens/);
+});
+
+test('match results: distance ignores GPS wobble and jumps, survival time stops when caught', () => {
+  const { room, ps, seekers: [s], hiders: [h, h2] } = setup();
+  const c = room.settings.center;
+  // h walks 60 m north at 1 m/s; h2 wobbles by 4 m; s jumps 120 m once.
+  run(room, 0, 151 * S, (p, t) => (p === h ? offset(c, Math.min(60, t / S), 0)
+    : p === h2 ? offset(c, 3.5, t) : p === s ? offset(c, t > 50 * S ? 120 : 0, 0) : c));
+  room.catchByCode(s, h.code, 150 * S);
+  room.end(ps[0], 200 * S);
+  const stats = (p) => room.view(ps[0], 200 * S).players.find((q) => q.id === p.id).stats;
+  assert.ok(stats(h).walked >= 50 && stats(h).walked <= 62, String(stats(h).walked));
+  assert.equal(stats(h2).walked, 0); assert.equal(stats(s).walked, 0);
+  assert.equal(stats(h).hid, 60 * S); assert.equal(stats(h2).hid, 110 * S); assert.equal(stats(s).hid, null);
+});

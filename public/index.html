@@ -96,7 +96,10 @@
       <input id="codein" class="digits" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Their 4-digit code" aria-label="Hider's 4-digit code">
       <button>Use code</button>
     </form>
-    <button id="more" class="quiet">Players and options</button>
+    <div class="row">
+      <button id="openchat" class="quiet">Team chat</button>
+      <button id="more" class="quiet">Players</button>
+    </div>
   </div>
   <div id="panel" hidden>
     <h2>Players</h2>
@@ -104,6 +107,16 @@
     <button id="end" class="wide">End game for everyone</button>
     <button class="leave wide">Leave game</button>
     <button id="closepanel" class="primary wide">Back to the map</button>
+  </div>
+  <div id="chat" hidden>
+    <h2 id="chattitle"></h2>
+    <div id="messages" aria-live="polite"></div>
+    <div id="quick" class="row chips"></div>
+    <form id="chatform" class="row">
+      <input id="chatin" maxlength="120" autocomplete="off" placeholder="Message your team" aria-label="Message your team">
+      <button class="primary">Send</button>
+    </form>
+    <button id="closechat" class="wide">Back to the map</button>
   </div>
   <div id="reveal" hidden>
     <strong id="rwho"></strong>
@@ -121,7 +134,10 @@
 <main id="over" class="screen">
   <h1 id="winner"></h1>
   <p class="lede" id="why"></p>
+  <div id="awards"></div>
+  <h2>Match results</h2>
   <ul id="results"></ul>
+  <button id="sharecard" class="wide">Share results</button>
   <button id="again" class="primary wide">Play again</button>
   <p id="againnote" class="fine"></p>
   <button class="leave quiet">Leave room</button>
