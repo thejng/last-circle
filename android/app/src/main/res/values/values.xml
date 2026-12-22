@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Last Circle</string>
+    <color name="night">#0c1613</color>
+    <style name="App" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/night</item>
+        <item name="android:colorAccent">#e6f94f</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
