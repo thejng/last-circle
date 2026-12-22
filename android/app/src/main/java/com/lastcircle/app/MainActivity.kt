@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     // The page stops and restarts GPS in one go when it comes back on screen, so don't react at once.
     private val stopLater = Runnable { GameService.stop(this) }
+    // Mobile data comes and goes outdoors, so keep trying while someone is looking.
+    private val retryLater = Runnable { if (failed && Session.visible) tryAgain() }
     private val prefs by lazy { getSharedPreferences("app", Context.MODE_PRIVATE) }
 
     private val askLocation = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -134,6 +136,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         Session.visible = true
         if (watching) GameService.start(this)
+        if (failed) tryAgain()
         Session.service?.update()
     }
 
@@ -147,6 +150,7 @@ class MainActivity : ComponentActivity() {
         if (isFinishing) { GameService.stop(this); inGame(false) }
         Session.onFix = null
         Session.game = null
+        main.removeCallbacksAndMessages(null)
         web?.destroy()
         super.onDestroy()
     }
@@ -200,13 +204,24 @@ class MainActivity : ComponentActivity() {
             openPage("$site/")
             return true
         }
-        private fun fail() { failed = true; showCover("Can't reach the game. Check your internet connection.", true) }
+        private fun fail() {
+            failed = true
+            showCover("Can't reach the game. Check your internet connection.", true)
+            main.removeCallbacks(retryLater)
+            main.postDelayed(retryLater, 5000)
+        }
+    }
+
+    private fun tryAgain() {
+        main.removeCallbacks(retryLater)
+        showCover("Connecting")
+        web?.reload()
     }
 
     private fun buildCover() {
         val px = resources.displayMetrics.density
         coverText = TextView(this).apply { setTextColor(0xFFF3F7F2.toInt()); textSize = 17f; gravity = Gravity.CENTER }
-        retry = Button(this).apply { text = "Try again"; setOnClickListener { showCover("Connecting"); web?.reload() } }
+        retry = Button(this).apply { text = "Try again"; setOnClickListener { tryAgain() } }
         cover = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER

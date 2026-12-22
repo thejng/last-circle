@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: android11, api: 30 }
+          - { name: android13, api: 33 }
           - { name: android15-a, api: 35 }
           - { name: android15-b, api: 35 }
     steps:
