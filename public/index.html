@@ -3,8 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#13231d">
-<title>Hide and Seek</title>
+<meta name="theme-color" content="#0c1613">
+<title>Last Circle: real-life hide and seek</title>
+<meta name="description" content="Hide for real. The circle keeps shrinking. Be the last one hidden.">
+<meta property="og:title" content="Last Circle">
+<meta property="og:description" content="Hide for real. The circle keeps shrinking. Tap to join the game.">
+<meta property="og:image" content="https://hide-and-seek-cxf9.onrender.com/preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Last Circle">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/leaflet.css">
 <link rel="stylesheet" href="/style.css">
@@ -13,18 +22,43 @@
 
 <div id="map" aria-label="Game map"></div>
 
+<div id="splash" role="status">
+  <div class="mark"><i></i><i></i><i></i></div>
+  <strong>Last Circle</strong>
+  <span id="splashtext">Connecting</span>
+</div>
+
 <main id="home" class="screen">
-  <h1>Hide<br>and Seek</h1>
-  <p class="lede">Hide for real. Stay inside the circle. Last until the end.</p>
+  <h1>Last<br>Circle</h1>
+  <p class="lede">Hide for real. The circle keeps shrinking. Be the last one hidden.</p>
   <label for="name">Your name</label>
   <input id="name" maxlength="16" autocomplete="nickname" placeholder="What friends call you">
-  <label for="joincode">Room code</label>
-  <div class="row">
-    <input id="joincode" class="digits" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 digits">
-    <button id="join" class="primary">Join</button>
+  <div id="avatars" role="radiogroup" aria-label="Your picture"></div>
+  <div class="join">
+    <label for="joincode">Room code</label>
+    <div class="row">
+      <input id="joincode" class="digits" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 digits">
+      <button id="join" class="primary">Join</button>
+    </div>
   </div>
   <button id="create" class="wide">Create a new room</button>
-  <p class="fine">Your phone will ask for your location. It is shared only with this game's server and players, and only while the page is open. Stay aware of traffic and people around you.</p>
+  <div id="account" hidden>
+    <button id="signin" class="wide">Sign in with Google</button>
+    <p id="signinnote" class="fine">Optional. It saves your match history.</p>
+    <div id="signedin" hidden>
+      <p>Signed in as <strong id="username"></strong></p>
+      <div class="row"><button id="history">Match history</button><button id="signout" class="quiet">Sign out</button></div>
+    </div>
+  </div>
+  <nav><button id="howto" class="quiet">How to play</button><a href="/privacy">Privacy and safety</a></nav>
+</main>
+
+<main id="past" class="screen">
+  <h1>Your matches</h1>
+  <div id="totals"></div>
+  <ul id="pastlist"></ul>
+  <button id="pastback" class="primary wide">Back</button>
+  <button id="pastclear" class="quiet">Delete my history</button>
 </main>
 
 <main id="lobby" class="screen">
@@ -49,23 +83,33 @@
   </section>
   <section id="rules">
     <h2>Rules</h2>
+    <div id="presets" role="radiogroup" aria-label="Game length">
+      <button data-preset="quick" role="radio"><strong>Quick</strong><span>11 min, 200 m</span></button>
+      <button data-preset="classic" role="radio"><strong>Classic</strong><span>31 min, 300 m</span></button>
+      <button data-preset="long" role="radio"><strong>Long</strong><span>55 min, 600 m</span></button>
+    </div>
     <fieldset id="settings">
       <label>A caught hider
         <select data-key="mode"><option value="out">Is out</option><option value="convert">Joins seekers</option></select></label>
-      <label>Seekers
-        <select data-key="seekers"><option value="0">Automatic</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
-      <label>Time to hide
-        <select data-key="hideSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="90">1 min 30 sec</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option></select></label>
-      <label>Time before each shrink
-        <select data-key="holdSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option><option value="420">7 min</option><option value="600">10 min</option></select></label>
-      <label>Shrinking takes
-        <select data-key="shrinkSec"><option value="10">10 sec</option><option value="30">30 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option></select></label>
-      <label>Number of shrinks
-        <select data-key="shrinks"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
-      <label>First zone width
-        <select data-key="startWidth"><option value="100">100 m</option><option value="200">200 m</option><option value="300">300 m</option><option value="400">400 m</option><option value="600">600 m</option><option value="800">800 m</option><option value="1000">1 km</option><option value="1500">1.5 km</option></select></label>
-      <label>Last zone width
-        <select data-key="endWidth"><option value="30">30 m</option><option value="50">50 m</option><option value="80">80 m</option><option value="120">120 m</option><option value="200">200 m</option></select></label>
+      <details>
+        <summary>Advanced</summary>
+        <label>Seekers
+          <select data-key="seekers"><option value="0">Automatic</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+        <label>Danger meter
+          <select data-key="danger"><option value="true">On</option><option value="false">Off</option></select></label>
+        <label>Time to hide
+          <select data-key="hideSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="90">1 min 30 sec</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option></select></label>
+        <label>Time before each shrink
+          <select data-key="holdSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option><option value="420">7 min</option><option value="600">10 min</option></select></label>
+        <label>Shrinking takes
+          <select data-key="shrinkSec"><option value="10">10 sec</option><option value="30">30 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option></select></label>
+        <label>Number of shrinks
+          <select data-key="shrinks"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+        <label>First zone width
+          <select data-key="startWidth"><option value="100">100 m</option><option value="200">200 m</option><option value="300">300 m</option><option value="400">400 m</option><option value="600">600 m</option><option value="800">800 m</option><option value="1000">1 km</option><option value="1500">1.5 km</option></select></label>
+        <label>Last zone width
+          <select data-key="endWidth"><option value="30">30 m</option><option value="40">40 m</option><option value="50">50 m</option><option value="80">80 m</option><option value="120">120 m</option><option value="200">200 m</option></select></label>
+      </details>
     </fieldset>
     <p class="fine" id="length"></p>
   </section>
@@ -83,15 +127,18 @@
     <div id="sub"></div>
   </div>
   <div id="outside" role="alert" hidden><strong id="outsec" class="digits"></strong><span id="outtext"></span></div>
+  <button id="stopbar" hidden></button>
   <div id="feed" aria-live="polite"></div>
   <div id="mapbtns">
     <button id="showzone">Zone</button>
     <button id="recentre" aria-label="Centre the map on me">Me</button>
   </div>
   <div id="bottom">
+    <div id="danger" hidden><i></i><span></span></div>
     <div class="who"><strong id="role"></strong><span id="hint"></span></div>
     <div id="mycode" hidden><span class="tag">Your code</span><strong class="digits"></strong></div>
     <button id="catch" class="primary wide" hidden></button>
+    <div id="watch" class="row" hidden><button id="watchnext">Follow a player</button><button id="watchall">Show everyone</button></div>
     <form id="codeform" class="row" hidden>
       <input id="codein" class="digits" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Their 4-digit code" aria-label="Hider's 4-digit code">
       <button>Use code</button>
@@ -104,9 +151,33 @@
   <div id="panel" hidden>
     <h2>Players</h2>
     <ul id="gplayers"></ul>
+    <h2>Options</h2>
+    <div class="row"><button id="soundbtn"></button><button id="themebtn"></button></div>
+    <button id="openreport" class="wide">Report a player</button>
+    <button id="stopgame" class="wide danger">Emergency stop</button>
+    <p class="fine">Freezes the game for everyone and shows them where you are. For real emergencies, call <a href="tel:112">112</a>.</p>
     <button id="end" class="wide">End game for everyone</button>
     <button class="leave wide">Leave game</button>
     <button id="closepanel" class="primary wide">Back to the map</button>
+  </div>
+  <div id="report" hidden>
+    <h2>Report a player</h2>
+    <label for="rabout">Who is it about?</label>
+    <select id="rabout"></select>
+    <label for="rreason">What happened?</label>
+    <select id="rreason"><option>Unsafe behaviour</option><option>Harassment or bullying</option><option>Cheating</option><option>Bad name or messages</option><option>Something else</option></select>
+    <label for="rnote">Details (optional)</label>
+    <input id="rnote" maxlength="300" autocomplete="off">
+    <p class="fine">This goes to whoever runs this site, not to the other players.</p>
+    <button id="rsend" class="primary wide">Send report</button>
+    <button id="rcancel" class="wide">Cancel</button>
+  </div>
+  <div id="stopped" role="alertdialog" hidden>
+    <strong id="stopwho"></strong>
+    <p id="stopline"></p>
+    <a href="tel:112" class="button">Call 112</a>
+    <button id="stopmap" class="wide">Show the map</button>
+    <button id="resume" class="wide">Everyone is safe, resume</button>
   </div>
   <div id="chat" hidden>
     <h2 id="chattitle"></h2>
@@ -131,21 +202,53 @@
   </div>
 </div>
 
+<div id="replay" class="screen">
+  <div id="rtop"><strong id="rtime" class="digits"></strong><span id="revent"></span></div>
+  <div id="rbottom">
+    <input id="rbar" type="range" step="1" aria-label="Replay position">
+    <div class="row"><button id="rplay" class="primary">Pause</button><button id="rclose">Back to results</button></div>
+  </div>
+</div>
+
 <main id="over" class="screen">
+  <div class="mark" aria-hidden="true"><i></i><i></i><i></i></div>
   <h1 id="winner"></h1>
   <p class="lede" id="why"></p>
   <div id="awards"></div>
   <h2>Match results</h2>
   <ul id="results"></ul>
-  <button id="sharecard" class="wide">Share results</button>
+  <div class="row"><button id="openreplay">Watch replay</button><button id="sharecard">Share results</button></div>
   <button id="again" class="primary wide">Play again</button>
   <p id="againnote" class="fine"></p>
   <button class="leave quiet">Leave room</button>
 </main>
 
+<div id="invite" class="sheet" hidden>
+  <h2>Scan to join</h2>
+  <div id="qr"></div>
+  <p>Or open <b id="invitehost"></b> and enter <b id="invitecode" class="digits"></b></p>
+  <button id="sendlink" class="primary wide">Send the link</button>
+  <button id="closeinvite" class="wide">Done</button>
+</div>
+
+<div id="guide" class="sheet" role="dialog" aria-label="How to play" hidden>
+  <div class="art"><svg viewBox="0 0 200 200" aria-hidden="true"></svg></div>
+  <h2 id="gtitle"></h2>
+  <p id="gtext"></p>
+  <button id="gcheck" class="wide">Check my GPS</button>
+  <button id="gnext" class="primary wide"></button>
+  <button id="gskip" class="quiet">Skip</button>
+</div>
+
+<div id="moment" aria-live="assertive" hidden><strong></strong><span></span></div>
 <div id="toast" role="status" hidden></div>
 <div id="offline" hidden>Reconnecting&hellip;</div>
 <script src="/leaflet.js"></script>
+<script src="/qrcode.js"></script>
+<script src="/fx.js"></script>
 <script src="/app.js"></script>
+<script src="/replay.js"></script>
+<script src="/firebase-config.js"></script>
+<script src="/account.js"></script>
 </body>
 </html>

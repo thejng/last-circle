@@ -228,3 +228,49 @@ test('match results: distance ignores GPS wobble and jumps, survival time stops 
   assert.equal(stats(h2).walked, 0); assert.equal(stats(s).walked, 0);
   assert.equal(stats(h).hid, 60 * S); assert.equal(stats(h2).hid, 110 * S); assert.equal(stats(s).hid, null);
 });
+
+test('emergency stop freezes every clock and shows only where that player is', () => {
+  const { room, seekers: [s], hiders: [h, h2] } = setup();
+  run(room, 0, 100 * S);
+  const before = room.view(h, 100 * S);
+  room.stop(h, 100 * S);
+  for (let t = 101; t < 700; t += 5) room.tick(t * S);
+  const during = room.view(s, 700 * S);
+  assert.equal(room.phase, 'seeking');
+  assert.deepEqual(during.zone, before.zone); assert.equal(during.clock, 100 * S);
+  const seen = (id) => !!during.players.find((p) => p.id === id).loc;
+  assert.ok(seen(h.id)); assert.ok(!seen(h2.id));
+  assert.throws(() => room.catchByCode(s, h.code, 700 * S), /stopped/);
+  assert.throws(() => room.resume(room.players.find((p) => p.id !== room.hostId && p !== h), 700 * S), /Only the host/);
+  room.resume(h, 700 * S);
+  assert.equal(room.zone(700 * S).until - 700 * S, before.zone.until - 100 * S);
+  assert.equal(room.endAt, (690 + 29 * 60) * S);
+});
+
+test('danger is only told to hiders, in rough steps, and can be turned off', () => {
+  const at = (d) => {
+    const { room, hiders: [h, h2], seekers } = setup();
+    run(room, 0, 91 * S, (p, t) => (p.role === 'seeker' ? offset(room.zone(t), d, 0) : room.zone(t)));
+    assert.equal(room.view(seekers[0], 91 * S).you.danger, 0);
+    return room.view(h, 91 * S).you.danger;
+  };
+  assert.deepEqual([10, 40, 80, 120].map(at), [3, 2, 1, 0]);
+  const { room, hiders: [h] } = setup(4, { danger: false });
+  run(room, 0, 91 * S);
+  assert.equal(room.view(h, 91 * S).you.danger, 0);
+});
+
+test('replay is only available afterwards and has everyone\'s path and catches', () => {
+  const { room, ps, seekers: [s], hiders: [h] } = setup(4, { mode: 'out' });
+  assert.throws(() => room.replay(), /ends/);
+  run(room, 0, 100 * S);
+  room.catchByCode(s, h.code, 100 * S);
+  run(room, 101 * S, 140 * S);
+  room.end(ps[0], 140 * S);
+  const r = room.replay(), track = (p) => r.players.find((q) => q.id === p.id).track;
+  assert.equal(r.from, -90); assert.equal(r.to, 50);
+  assert.deepEqual(track(h)[0], [-90, 0, 0]);
+  assert.ok(track(s).at(-1)[0] > track(h).at(-1)[0], 'tracking stops when you are out');
+  assert.equal(r.marks[0].kind, 'caught'); assert.equal(r.marks[0].by, s.id);
+  assert.ok(!JSON.stringify(r).includes(s.token));
+});

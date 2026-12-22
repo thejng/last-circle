@@ -1,10 +1,24 @@
 {
-  "name": "hide-and-seek",
+  "name": "last-circle",
   "version": "1.0.0",
   "private": true,
-  "description": "Real-life hide and seek with a shrinking zone",
+  "description": "Last Circle: real-life hide and seek inside a shrinking circle",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node --test" },
-  "engines": { "node": ">=20" },
-  "dependencies": { "leaflet": "1.9.4", "ws": "8.23.4" }
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "build": "esbuild src/account.js --bundle --minify --format=iife --target=es2020 --outfile=public/account.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "leaflet": "1.9.4",
+    "qrcode-generator": "2.0.4",
+    "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "firebase": "13.5.1"
+  }
 }

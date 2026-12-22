@@ -3,6 +3,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { WebSocketServer } = require('ws');
 const { Room, GameError } = require('./game');
 
@@ -10,35 +11,53 @@ const PORT = process.env.PORT || 3000;
 const ROOM_IDLE_MS = 30 * 60_000;
 const MAX_ROOMS = 200;
 
-// ---- static files (fixed list, so no path from a request reaches the disk) ----
-const leaflet = path.dirname(require.resolve('leaflet/dist/leaflet.js'));
+// ---- static files ----
+// A fixed list, read and compressed once at the start, so no path from a request reaches the disk.
 const pub = path.join(__dirname, 'public');
-const files = {
-  '/': [pub, 'index.html', 'text/html; charset=utf-8'],
-  '/app.js': [pub, 'app.js', 'text/javascript; charset=utf-8'],
-  '/style.css': [pub, 'style.css', 'text/css; charset=utf-8'],
-  '/icon.svg': [pub, 'icon.svg', 'image/svg+xml'],
-  '/leaflet.js': [leaflet, 'leaflet.js', 'text/javascript; charset=utf-8'],
-  '/leaflet.css': [leaflet, 'leaflet.css', 'text/css; charset=utf-8'],
+const leaflet = path.dirname(require.resolve('leaflet/dist/leaflet.js'));
+const TYPES = {
+  html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
+  svg: 'image/svg+xml', png: 'image/png', webmanifest: 'application/manifest+json',
+};
+const files = new Map();
+function serve(url, dir, name) {
+  const body = fs.readFileSync(path.join(dir, name)), ext = name.split('.').pop();
+  files.set(url, {
+    type: TYPES[ext], body, zipped: ext === 'png' ? null : zlib.gzipSync(body),
+    etag: `"${crypto.createHash('sha1').update(body).digest('hex').slice(0, 16)}"`,
+  });
+}
+serve('/', pub, 'index.html');
+serve('/privacy', pub, 'privacy.html');
+for (const f of ['app.js', 'fx.js', 'replay.js', 'account.js', 'firebase-config.js', 'style.css', 'icon.svg',
+  'icon-192.png', 'icon-512.png', 'preview.png', 'manifest.webmanifest']) serve(`/${f}`, pub, f);
+for (const f of ['leaflet.js', 'leaflet.css']) serve(`/${f}`, leaflet, f);
+serve('/qrcode.js', path.dirname(require.resolve('qrcode-generator')), path.basename(require.resolve('qrcode-generator')));
+
+const HEADERS = {
+  'Cache-Control': 'no-cache',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin', // OpenStreetMap needs to see the site address
+  'Permissions-Policy': 'geolocation=(self), screen-wake-lock=(self)',
+  // The Google addresses are for signing in and saving match history.
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; " +
+    "script-src 'self' https://apis.google.com; frame-src https://*.firebaseapp.com https://accounts.google.com; " +
+    "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: https://*.googleapis.com; " +
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (url === '/health') return res.end('ok');
   // Check this before updating the site: an update ends every running game.
   if (url === '/status') return res.end(JSON.stringify({ rooms: rooms.size, playing: [...rooms.values()].filter((r) => r.playing).length }));
-  const file = files[url];
+  const file = files.get(url);
   if (!file || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404); return res.end('Not found'); }
-  res.writeHead(200, {
-    'Content-Type': file[2],
-    'Cache-Control': 'no-cache',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'strict-origin-when-cross-origin', // OpenStreetMap needs to see the site address
-    'Permissions-Policy': 'geolocation=(self), screen-wake-lock=(self)',
-    'Content-Security-Policy': "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; " +
-      "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
-  });
-  if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(path.join(file[0], file[1])).pipe(res);
+  const headers = { ...HEADERS, 'Content-Type': file.type, ETag: file.etag, Vary: 'Accept-Encoding' };
+  if (req.headers['if-none-match']?.replace(/^W\//, '') === file.etag) { res.writeHead(304, headers); return res.end(); }
+  const zip = file.zipped && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  if (zip) headers['Content-Encoding'] = 'gzip';
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : zip ? file.zipped : file.body);
 });
 
 // ---- rooms ----
@@ -85,7 +104,7 @@ const actions = {
   create(ws, m, now) {
     if (rooms.size >= MAX_ROOMS) throw new GameError('The server is full. Try again later.');
     const room = new Room(newCode(), now);
-    const player = room.addPlayer(m.name, now);
+    const player = room.addPlayer(m.name, now, m.avatar);
     rooms.set(room.code, room);
     sit(ws, room, player);
   },
@@ -93,7 +112,7 @@ const actions = {
     if (tooManyMisses(ws.ip)) throw new GameError('Too many wrong codes. Wait a minute.');
     const room = rooms.get(String(m.code));
     if (!room) { misses.set(ws.ip, (misses.get(ws.ip) || 0) + 1); throw new GameError('No room has that code.'); }
-    sit(ws, room, room.addPlayer(m.name, now));
+    sit(ws, room, room.addPlayer(m.name, now, m.avatar));
   },
   resume(ws, m) {
     const seat = seats.get(String(m.token));
@@ -111,6 +130,17 @@ const seated = {
   kick: (r, p, m, now) => { const q = r.kick(p, m.id, now); if (q && q !== p) dropSeat(q, 'The host removed you from the room.'); },
   leave: (r, p, m, now) => { r.leave(p, now); dropSeat(p); },
   say: (r, p, m, now) => r.say(p, m.text, now),
+  stop: (r, p, m, now) => r.stop(p, now),
+  unpause: (r, p, m, now) => r.resume(p, now),
+  replay: (r, p) => send(seats.get(p.token)?.ws, { type: 'replay', replay: r.replay() }),
+  // Reports go to the server log, where whoever runs the site can read them.
+  report: (r, p, m) => {
+    p.reports = (p.reports || 0) + 1;
+    if (p.reports > 5) throw new GameError('You have sent several reports already.');
+    const line = (v, n) => String(v ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, n);
+    console.log('REPORT', JSON.stringify({ at: new Date().toISOString(), room: r.code, from: p.name, about: r.byId(m.about)?.name ?? 'the game', reason: line(m.reason, 40), note: line(m.note, 300) }));
+    send(seats.get(p.token)?.ws, { type: 'reported' });
+  },
   end: (r, p, m, now) => r.end(p, now),
   again: (r, p, m, now) => r.again(p, now),
 };
@@ -137,7 +167,7 @@ wss.on('connection', (ws, req) => {
         const { room, player } = ws.seat;
         room.touchedAt = now;
         seated[m.type](room, player, m, now);
-        if (m.type !== 'loc') push(room); // positions go out with the next tick
+        if (!['loc', 'replay', 'report'].includes(m.type)) push(room); // positions go out with the next tick
       }
     } catch (err) {
       if (!(err instanceof GameError)) console.error(err);
@@ -174,4 +204,4 @@ setInterval(() => {
   }
 }, 15_000);
 
-server.listen(PORT, () => console.log(`Hide and seek is running on port ${PORT}`));
+server.listen(PORT, () => console.log(`Last Circle is running on port ${PORT}`));

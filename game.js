@@ -13,6 +13,9 @@ const CATCH_DENIED_MS = 30_000; // after "not caught", only the code works for t
 const GPS_FRESH_MS = 20_000;
 const GPS_LOST_OUT_MS = 120_000; // phone silent for this long: out
 const LOBBY_GONE_MS = 180_000;
+const AVATARS = 12;
+const TRACK_EVERY_MS = 4000;
+const TRACK_MAX = 1500; // points per player, enough for 100 minutes
 
 const DEFAULTS = {
   hideSec: 90, holdSec: 300, shrinkSec: 60, shrinks: 4,
@@ -20,6 +23,7 @@ const DEFAULTS = {
   outsideSec: 30, flashEverySec: 90, flashForSec: 10,
   mode: 'out', // 'out': caught hiders are out. 'convert': they become seekers.
   seekers: 0, // 0 = automatic, by number of players
+  danger: true, // hiders feel a heartbeat when a seeker is near
   center: { lat: 28.7508, lng: 77.1163 },
 };
 
@@ -66,7 +70,7 @@ class Room {
   }
 
   // ---- people ----
-  addPlayer(name, now) {
+  addPlayer(name, now, avatar) {
     if (this.phase !== 'lobby') throw new GameError('That game has already started.');
     if (this.players.length >= MAX_PLAYERS) throw new GameError(`That room is full (${MAX_PLAYERS} players).`);
     name = cleanText(name, 16);
@@ -75,6 +79,7 @@ class Room {
     for (let i = 2; this.players.some((p) => p.name.toLowerCase() === unique.toLowerCase()); i++) unique = `${name} ${i}`;
     const p = {
       id: crypto.randomBytes(4).toString('hex'), token: crypto.randomBytes(16).toString('hex'),
+      avatar: Number.isInteger(avatar) && avatar >= 0 && avatar < AVATARS ? avatar : Math.floor(this.random() * AVATARS),
       name: unique, connected: true, seenAt: now, loc: null,
       role: null, status: 'active', code: null, outsideSince: null, catch: null,
       deniedUntil: 0, wrongCodes: [], reason: null, catches: 0,
@@ -117,7 +122,7 @@ class Room {
     if (![lat, lng, acc].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || acc < 0) return;
     const before = p.loc;
     p.loc = { lat, lng, acc, at: now };
-    if (this.playing && p.status === 'active') this.addWalk(p, before);
+    if (this.playing && !this.paused && p.status === 'active') this.addWalk(p, before);
   }
   // Only count a move once it is bigger than the GPS error, so standing still adds nothing.
   // Anything much faster than 10 m/s is a GPS jump or a vehicle, so start again from there.
@@ -139,6 +144,7 @@ class Room {
       if (Number.isFinite(patch?.[key])) s[key] = Math.min(hi, Math.max(lo, Math.round(patch[key])));
     }
     if (['convert', 'out'].includes(patch?.mode)) s.mode = patch.mode;
+    if (typeof patch?.danger === 'boolean') s.danger = patch.danger;
     const c = patch?.center;
     if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
       if (c.lat < DELHI.south || c.lat > DELHI.north || c.lng < DELHI.west || c.lng > DELHI.east) {
@@ -174,7 +180,7 @@ class Room {
       Object.assign(q, {
         role: i < count ? 'seeker' : 'hider', startRole: i < count ? 'seeker' : 'hider', status: 'active',
         code, outsideSince: null, catch: null, deniedUntil: 0, wrongCodes: [], reason: null, catches: 0,
-        walked: 0, walkFrom: null, hidUntil: null, teamSince: now, saidAt: [],
+        walked: 0, walkFrom: null, hidUntil: null, teamSince: now, saidAt: [], track: [],
       });
     });
 
@@ -190,10 +196,36 @@ class Room {
     this.result = null;
     this.events = [];
     this.chat = [];
+    this.marks = [];
+    this.trackedAt = -Infinity;
+    this.paused = null;
     this.phase = 'hiding';
     this.seekAt = now + s.hideSec * 1000;
     this.endAt = this.seekAt + (s.shrinks * (s.holdSec + s.shrinkSec) + s.holdSec) * 1000;
     this.log(now, 'Hiders, go hide!');
+  }
+
+  // ---- emergency stop ----
+  // Any player can freeze the game. While it is frozen everyone can see where that player is.
+  stop(p, now) {
+    if (!this.playing || this.paused) return;
+    this.paused = { by: p.id, name: p.name, at: now };
+    this.log(now, `${p.name} stopped the game`);
+  }
+  resume(p, now) {
+    if (!this.paused) return;
+    if (p.id !== this.hostId && p.id !== this.paused.by) throw new GameError('Only the host or the player who stopped it can resume.');
+    const gap = now - this.paused.at;
+    this.paused = null;
+    this.seekAt += gap;
+    this.endAt += gap;
+    for (const q of this.players) {
+      if (q.outsideSince !== null) q.outsideSince += gap;
+      if (q.catch) q.catch.until += gap;
+      if (q.hidUntil !== null) q.hidUntil += gap;
+      q.deniedUntil += gap;
+    }
+    this.log(now, 'The game is back on');
   }
 
   // ---- zone and flashes ----
@@ -255,7 +287,7 @@ class Room {
     h.catch = { by: seeker.id, until: now + CATCH_REPLY_MS };
   }
   answerCatch(h, yes, now) {
-    if (!h.catch || h.status !== 'active' || this.phase !== 'seeking') return;
+    if (!h.catch || h.status !== 'active' || this.phase !== 'seeking' || this.paused) return;
     const seeker = this.byId(h.catch.by);
     h.catch = null;
     if (yes) return this.caught(h, seeker, now);
@@ -271,6 +303,7 @@ class Room {
     this.caught(h, seeker, now);
   }
   needSeeking(p) {
+    if (this.paused) throw new GameError('The game is stopped.');
     if (this.phase !== 'seeking') throw new GameError('Wait until the seekers are released.');
     if (p.role !== 'seeker' || p.status !== 'active') throw new GameError('Only seekers can catch.');
   }
@@ -278,6 +311,7 @@ class Room {
     h.catch = null;
     h.outsideSince = null;
     h.hidUntil = now;
+    this.mark(h, now, 'caught', seeker);
     h.teamSince = now;
     if (seeker) seeker.catches++;
     const by = seeker ? ` by ${seeker.name}` : '';
@@ -295,11 +329,50 @@ class Room {
   knockOut(p, now, reason) {
     p.status = 'out';
     if (p.role === 'hider') p.hidUntil = now;
+    this.mark(p, now, 'out');
     p.teamSince = now;
     p.reason = reason;
     p.catch = null;
     p.outsideSince = null;
     this.log(now, `${p.name} is out: ${reason}`);
+  }
+
+  // How close the nearest seeker is, in rough steps only: 0 (none near) to 3 (right here).
+  danger(p, now) {
+    if (!this.settings.danger || this.phase !== 'seeking' || p.role !== 'hider' || p.status !== 'active' || !p.loc) return 0;
+    let nearest = Infinity;
+    for (const s of this.active('seeker')) {
+      if (s.loc && now - s.loc.at < GPS_FRESH_MS) nearest = Math.min(nearest, distance(p.loc, s.loc));
+    }
+    return nearest <= 25 ? 3 : nearest <= 50 ? 2 : nearest <= 90 ? 1 : 0;
+  }
+
+  // ---- replay: whole metres east and north of the first zone's centre ----
+  spot(loc) {
+    const c = this.circles[0];
+    return [Math.round((loc.lng - c.lng) * 111320 * Math.cos(rad(c.lat))), Math.round((loc.lat - c.lat) * 111320)];
+  }
+  mark(p, now, kind, by) {
+    if (p.loc) this.marks.push({ t: Math.round((now - this.seekAt) / 1000), id: p.id, kind, by: by?.id ?? null, at: this.spot(p.loc) });
+  }
+  record(now) {
+    if (now - this.trackedAt < TRACK_EVERY_MS) return;
+    this.trackedAt = now;
+    const t = Math.round((now - this.seekAt) / 1000);
+    for (const p of this.players) {
+      if (p.status === 'active' && p.loc && p.track.length < TRACK_MAX) p.track.push([t, ...this.spot(p.loc)]);
+    }
+  }
+  replay() {
+    if (this.phase !== 'ended') throw new GameError('The replay is ready when the game ends.');
+    const s = this.settings;
+    return {
+      center: { lat: this.circles[0].lat, lng: this.circles[0].lng },
+      circles: this.circles.map((c) => [...this.spot(c), Math.round(c.r)]),
+      from: -s.hideSec, to: Math.round(this.result.length / 1000), hold: s.holdSec, shrink: s.shrinkSec, mode: s.mode,
+      players: this.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, role: p.startRole, track: p.track })),
+      marks: this.marks,
+    };
   }
 
   // ---- team chat ----
@@ -329,7 +402,8 @@ class Room {
       for (const p of [...this.players]) if (!p.connected && now - p.seenAt > LOBBY_GONE_MS) this.leave(p, now);
       return;
     }
-    if (!this.playing) return;
+    if (!this.playing || this.paused) return;
+    this.record(now);
     if (this.phase === 'hiding' && now >= this.seekAt) {
       this.phase = 'seeking';
       this.log(now, 'Seekers are released!');
@@ -353,7 +427,8 @@ class Room {
     else if (!this.active('seeker').length) this.finish(now, 'hiders', 'No seekers are left.');
   }
   finish(now, winner, why) {
-    this.result = { winner, why, survivors: winner === 'hiders' ? this.active('hider').map((p) => p.name) : [], length: now - this.seekAt };
+    if (this.paused) { now = this.paused.at; this.paused = null; }
+    this.result = { id: crypto.randomBytes(8).toString('hex'), at: Date.now(), winner, why, survivors: winner === 'hiders' ? this.active('hider').map((p) => p.name) : [], length: Math.max(0, now - this.seekAt) };
     this.phase = 'ended';
     for (const p of this.players) { p.catch = null; p.outsideSince = null; p.hidUntil ??= now; }
     this.log(now, why);
@@ -378,30 +453,33 @@ class Room {
   }
 
   // ---- what one player is allowed to know ----
-  view(me, now) {
+  view(me, real) {
+    const now = this.paused ? this.paused.at : real; // clocks stand still during an emergency stop
     const flash = this.flash(now);
     const seesAll = this.phase === 'ended' || (this.playing && me.status === 'out');
-    const sees = (p) => p === me || seesAll || (this.playing && me.role === 'seeker' &&
+    const sees = (p) => p === me || seesAll || p.id === this.paused?.by || (this.playing && me.role === 'seeker' &&
       p.status === 'active' && (p.role === 'seeker' || flash.on));
-    const target = this.target(me, now);
+    const target = this.paused ? null : this.target(me, now);
     const zone = this.zone(now);
     return {
-      now, code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
+      now: real, clock: now, paused: this.paused && { by: this.paused.by, name: this.paused.name },
+      code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
       autoSeekers: autoSeekers(this.players.length), maxPlayers: MAX_PLAYERS,
       you: {
         id: me.id, name: me.name, role: me.role, status: me.status, reason: me.reason, catches: me.catches,
         code: this.playing && me.role === 'hider' && me.status === 'active' ? me.code : null,
         outUntil: me.outsideSince === null ? null : me.outsideSince + this.settings.outsideSec * 1000,
         catch: me.catch ? { by: this.byId(me.catch.by)?.name ?? 'A seeker', until: me.catch.until } : null,
+        danger: this.danger(me, now),
         target: target ? { id: target.id, name: target.name } : null,
       },
       players: this.players.map((p) => ({
-        id: p.id, name: p.name, connected: p.connected, role: p.role, startRole: p.startRole ?? null,
+        id: p.id, name: p.name, avatar: p.avatar, connected: p.connected, role: p.role, startRole: p.startRole ?? null,
         status: p.status, reason: p.reason, catches: p.catches,
         stats: this.phase !== 'ended' ? null : {
           walked: Math.round(p.walked), hid: p.startRole === 'hider' ? Math.max(0, p.hidUntil - this.seekAt) : null,
         },
-        gps: !!p.loc && now - p.loc.at < 60_000,
+        gps: !!p.loc && real - p.loc.at < 60_000,
         away: this.phase === 'lobby' && !!p.loc && outside(p.loc, { ...this.settings.center, r: this.settings.startWidth / 2 }),
         loc: p.loc && sees(p) ? { lat: p.loc.lat, lng: p.loc.lng, acc: p.loc.acc } : null,
       })),

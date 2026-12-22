@@ -6,6 +6,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
+const AVATARS = ['🦊', '🐯', '🐼', '🐸', '🦉', '🐺', '🐙', '🦅', '🐍', '🐝', '🦁', '🐨'];
 const COLOR = { hider: '#6fe3b1', seeker: '#e6f94f', out: '#b9b9b9' };
 
 let ws, state = null, skew = 0, retry = 0, replaced = false;
@@ -15,7 +16,7 @@ const tab = {
   set(v) { try { v == null ? sessionStorage.removeItem('hs-token') : sessionStorage.setItem('hs-token', v); } catch { /* private mode */ } },
 };
 let token = tab.get() || store.get('hs-token');
-const serverNow = () => Date.now() + skew;
+const serverNow = () => (state?.paused ? state.clock : Date.now() + skew); // clocks stand still during an emergency stop
 
 // ---- connection ----
 let pending = null; // a create or join waiting for the connection
@@ -25,13 +26,16 @@ function connect() {
     retry = 0;
     show($('offline'), false);
     if (pending) { send(pending); pending = null; } else if (token) send({ type: 'resume', token });
+    if (!token) hideSplash();
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.type === 'state') { skew = m.state.now - Date.now(); state = m.state; render(); }
+    if (m.type === 'state') { skew = m.state.now - Date.now(); state = m.state; render(); hideSplash(); }
     if (m.type === 'chat') renderChat(m.messages);
     if (m.type === 'joined') { token = m.token; tab.set(token); store.set('hs-token', token); startGps(); if (lastFix) sendFix(); }
-    if (m.type === 'left') { goHome(); if (m.notice) toast(m.notice); }
+    if (m.type === 'replay') replay.open(m.replay);
+    if (m.type === 'reported') { $('report').hidden = true; toast('Report sent. Thank you.'); }
+    if (m.type === 'left') { hideSplash(); goHome(); if (m.notice) toast(m.notice); }
     if (m.type === 'replaced') { replaced = true; state = null; screen('home'); toast('This game is open in another tab.'); }
     if (m.type === 'error') toast(m.text);
   };
@@ -41,6 +45,9 @@ function connect() {
     setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
   };
 }
+const opened = Date.now();
+function hideSplash() { setTimeout(() => $('splash').classList.add('gone'), Math.max(0, 700 - (Date.now() - opened))); }
+setTimeout(() => text($('splashtext'), 'Waking up the server. This can take a minute.'), 5000);
 function send(m) {
   if (ws?.readyState === 1) { ws.send(JSON.stringify(m)); return true; }
   return false;
@@ -79,29 +86,13 @@ function sendFix() {
 // Some phones report nothing while you stand still, so repeat the last fix for a while.
 setInterval(() => { if (state && lastFix && Date.now() - lastSent > 5000 && Date.now() - lastFix.at < 60000) sendFix(); }, 1000);
 
-// ---- screen on, sound, vibration ----
-let lock = null, audio = null;
+// ---- keep the screen on ----
+let lock = null;
 async function keepAwake() {
   if (!state || lock || !navigator.wakeLock) return;
   try { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; }); } catch { /* low battery */ }
 }
-function unlockAudio() {
-  const A = window.AudioContext || window.webkitAudioContext;
-  if (A && !audio) audio = new A();
-  audio?.resume();
-  keepAwake();
-}
-document.addEventListener('pointerup', unlockAudio);
-function buzz(pitches, pattern) {
-  navigator.vibrate?.(pattern);
-  if (audio?.state !== 'running') return;
-  pitches.forEach((f, i) => {
-    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.18;
-    o.frequency.value = f;
-    g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.17);
-  });
-}
+document.addEventListener('pointerup', () => { fx.unlock(); keepAwake(); });
 
 // ---- maps ----
 const tiles = () => L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -110,10 +101,11 @@ const tiles = () => L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 const map = L.map('map', { zoomControl: false }).setView([28.7508, 77.1163], 16);
 tiles().addTo(map);
 // Everything outside the zone is shaded red: one huge shape with the zone cut out.
-const shade = L.polygon([], { stroke: false, fillColor: '#ff2d1f', fillOpacity: 0.34, interactive: false }).addTo(map);
-const edge = L.circle([0, 0], { radius: 1, color: '#e0190c', weight: 4, fill: false, interactive: false }).addTo(map);
-const nextRing = L.circle([0, 0], { radius: 1, color: '#13231d', weight: 4, dashArray: '9 8', fill: false, interactive: false });
-const wayBack = L.polyline([], { color: '#13231d', weight: 5, dashArray: '2 9', interactive: false }).addTo(map);
+const shade = L.polygon([], { stroke: false, fillColor: '#ff2d1f', fillOpacity: 0.3, interactive: false }).addTo(map);
+const glow = L.circle([0, 0], { radius: 1, className: 'zoneglow', fill: false, interactive: false }).addTo(map);
+const edge = L.circle([0, 0], { radius: 1, className: 'zoneedge', fill: false, interactive: false }).addTo(map);
+const nextRing = L.circle([0, 0], { radius: 1, className: 'nextring', weight: 4, dashArray: '9 8', fill: false, interactive: false });
+const wayBack = L.polyline([], { className: 'wayback', weight: 5, dashArray: '2 9', interactive: false }).addTo(map);
 const pins = new Map();
 
 function ring(c, r) {
@@ -128,7 +120,15 @@ function drawZone(z) {
   if (!z) return;
   shade.setLatLngs([[[z.lat - 3, z.lng - 3], [z.lat - 3, z.lng + 3], [z.lat + 3, z.lng + 3], [z.lat + 3, z.lng - 3]], ring(z, z.r)]);
   edge.setLatLng(z).setRadius(z.r);
+  glow.setLatLng(z).setRadius(z.r);
   if (z.next) nextRing.setLatLng(z.next).setRadius(z.next.r).addTo(map); else nextRing.remove();
+}
+function pinIcon({ name, avatar, role, me, out, flash }) {
+  const el = document.createElement('div');
+  el.style.setProperty('--c', out ? COLOR.out : COLOR[role]);
+  el.className = `pin${me ? ' me' : ''}${flash ? ' flash' : ''}${out ? ' out' : ''}`;
+  el.append(Object.assign(document.createElement('i'), { textContent: AVATARS[avatar] }), Object.assign(document.createElement('b'), { textContent: me ? 'You' : name }));
+  return L.divIcon({ html: el, className: '', iconSize: [40, 40] });
 }
 function drawPins(s) {
   const keep = new Set();
@@ -139,19 +139,19 @@ function drawPins(s) {
     const flash = p.role === 'hider' && s.flash.on && s.you.role === 'seeker';
     const look = `${me}|${p.role}|${p.status}|${flash}`;
     let pin = pins.get(p.id);
-    if (!pin) { pin = { marker: L.marker([0, 0], { interactive: false, keyboard: false }).addTo(map) }; pins.set(p.id, pin); }
+    if (!pin) { pin = { marker: L.marker([0, 0], { icon: L.divIcon({ className: '' }), interactive: false, keyboard: false }).addTo(map) }; pins.set(p.id, pin); }
     pin.marker.setLatLng(p.loc);
     if (pin.look !== look) {
       pin.look = look;
-      const el = document.createElement('div');
-      el.style.setProperty('--c', p.status === 'out' ? COLOR.out : COLOR[p.role]);
-      el.className = `pin${me ? ' me' : ''}${flash ? ' flash' : ''}`;
-      el.append(document.createElement('i'), Object.assign(document.createElement('b'), { textContent: me ? 'You' : p.name }));
-      pin.marker.setIcon(L.divIcon({ html: el, className: '', iconSize: [28, 28] }));
+      pin.marker.setIcon(pinIcon({ ...p, me, flash, out: p.status === 'out' }));
       pin.marker.setZIndexOffset(me ? 1000 : 0);
     }
   }
   for (const [id, pin] of pins) if (!keep.has(id)) { pin.marker.remove(); pins.delete(id); }
+}
+function clearPins() {
+  for (const pin of pins.values()) pin.marker.remove();
+  pins.clear(); wayBack.setLatLngs([]);
 }
 function fitZone() {
   const z = state?.zone;
@@ -170,7 +170,7 @@ function drawWayBack(s) {
   const k = d / (d + z.r);
   wayBack.setLatLngs([me, [me.lat + (z.lat - me.lat) * k, me.lng + (z.lng - me.lng) * k]]);
 }
-$('showzone').onclick = fitZone;
+$('showzone').onclick = () => { follow = null; fitZone(); };
 $('recentre').onclick = () => {
   const me = state?.players.find((p) => p.id === state.you.id);
   if (me?.loc) map.setView(me.loc, Math.max(map.getZoom(), 17)); else fitZone();
@@ -213,7 +213,8 @@ function goHome() {
   if (store.get('hs-token') === token) store.set('hs-token', null);
   token = null; state = null; tab.set(null);
   document.body.className = '';
-  stopGps(); lock?.release(); feedSeen = 0; chatSeen = 0; chatTeam = null; lobbyKey = null;
+  stopGps(); lock?.release(); replay.close(); follow = null;
+  for (const id of ['panel', 'report', 'invite', 'stopped', 'stopbar']) $(id).hidden = true; feedSeen = 0; chatSeen = 0; chatTeam = null; lobbyKey = null;
   $('chat').hidden = true;
   screen('home');
 }
@@ -223,6 +224,7 @@ function list(ul, rows) {
   ul.dataset.key = key;
   ul.replaceChildren(...rows.map((r) => {
     const li = document.createElement('li');
+    if (r.avatar != null) li.append(Object.assign(document.createElement('span'), { className: 'a', textContent: AVATARS[r.avatar] }));
     li.append(Object.assign(document.createElement('span'), { className: 'n', textContent: r.name }),
       Object.assign(document.createElement('span'), { className: `s${r.wait ? ' wait' : ''}`, textContent: r.note }));
     if (r.button) {
@@ -242,8 +244,13 @@ function render() {
   if (s.phase === 'lobby') renderLobby(s, host);
   else if (s.phase === 'ended') renderOver(s, host);
   else renderGame(s, host);
-  was = { phase: s.phase, role: you.role, status: you.status, catch: !!you.catch, target: you.target?.id, flash: s.flash.on, zone: s.zone?.state, stage: s.zone?.stage };
+  was = { phase: s.phase, role: you.role, status: you.status, catches: you.catches, catch: !!you.catch, target: you.target?.id, flash: s.flash.on, zone: s.zone?.state, stage: s.zone?.stage, paused: !!s.paused, out: you.outUntil !== null };
 }
+const PRESETS = {
+  quick: { hideSec: 60, holdSec: 120, shrinkSec: 30, shrinks: 3, startWidth: 200, endWidth: 40 },
+  classic: { hideSec: 90, holdSec: 300, shrinkSec: 60, shrinks: 4, startWidth: 300, endWidth: 50 },
+  long: { hideSec: 180, holdSec: 420, shrinkSec: 120, shrinks: 5, startWidth: 600, endWidth: 80 },
+};
 function renderLobby(s, host) {
   screen('lobby');
   chatTeam = null;
@@ -253,13 +260,17 @@ function renderLobby(s, host) {
   text($('count'), `${s.players.length} of ${s.maxPlayers}`);
   show($('gpswarn'), !!gpsError); text($('gpswarn'), gpsError || '');
   list($('players'), s.players.map((p) => ({
-    name: p.name + (p.id === s.you.id ? ' (you)' : ''),
+    avatar: p.avatar, name: p.name + (p.id === s.you.id ? ' (you)' : ''),
     note: [p.id === s.hostId && 'Host', !p.connected ? 'Disconnected' : !p.gps ? 'Waiting for GPS' : p.away ? 'Outside the circle' : 'Ready'].filter(Boolean).join(', '),
     wait: !p.connected || !p.gps || p.away,
     button: host && p.id !== s.you.id ? { label: 'Remove', go: () => send({ type: 'kick', id: p.id }) } : null,
   })));
   show($('places'), host);
   $('settings').disabled = !host;
+  for (const b of document.querySelectorAll('#presets button')) {
+    b.disabled = !host;
+    b.setAttribute('aria-checked', String(Object.entries(PRESETS[b.dataset.preset]).every(([k, v]) => s.settings[k] === v)));
+  }
   for (const el of document.querySelectorAll('#settings select')) {
     const v = String(s.settings[el.dataset.key]);
     if (document.activeElement === el) continue;
@@ -268,7 +279,7 @@ function renderLobby(s, host) {
   }
   text(document.querySelector('[data-key=seekers] option'), `Automatic (${s.autoSeekers})`);
   const t = s.settings, total = t.hideSec + t.shrinks * (t.holdSec + t.shrinkSec) + t.holdSec;
-  text($('length'), `The dashed circle on the map is the next zone. A full game lasts up to ${mmss(total * 1000)} minutes. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
+  text($('length'), `A full game lasts up to ${mmss(total * 1000)} minutes. The dashed circle on the map is the next zone. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
   drawLobbyMap(t, host);
   const n = s.players.length, waiting = s.players.filter((p) => !p.connected || !p.gps).length;
   show($('start'), host);
@@ -285,7 +296,7 @@ function renderGame(s, host) {
   const zone = s.zone;
   document.body.className = [out ? 'watching' : you.role, zone.state === 'shrink' ? 'shrinking' : ''].join(' ').trim();
   text($('role'), out ? 'You are out' : you.role === 'seeker' ? 'You are a seeker' : 'You are a hider');
-  text($('hint'), out ? `${you.reason[0].toUpperCase()}${you.reason.slice(1)}. You can watch everyone.`
+  text($('hint'), out ? `${you.reason[0].toUpperCase()}${you.reason.slice(1)}. ${follow ? `Following ${s.players.find((p) => p.id === follow)?.name}.` : 'You can watch everyone.'}`
     : you.role === 'hider' ? `${s.phase === 'hiding' ? 'Go hide' : 'Stay'} inside the red circle. ${seekerLine(s)}`
     : s.phase === 'hiding' ? 'Stay here and don’t look.'
     : you.target ? `${you.target.name} is close.` : 'Get close to a hider to catch them.');
@@ -294,6 +305,28 @@ function renderGame(s, host) {
   show($('catch'), seeking && !!you.target);
   if (you.target) text($('catch'), `Catch ${you.target.name}`);
   show($('codeform'), seeking);
+  show($('watch'), out);
+  if (out && follow) {
+    const p = s.players.find((q) => q.id === follow);
+    if (p?.loc && p.status === 'active') map.panTo(p.loc); else follow = null;
+  }
+  const level = you.danger;
+  show($('danger'), level > 0);
+  $('danger').dataset.level = $('game').dataset.danger = level;
+  if (level) text($('danger').querySelector('span'), ['', 'A seeker is nearby', 'A seeker is close', 'A seeker is right here'][level]);
+  // Emergency stop
+  if (!s.paused) stopSeen = false;
+  show($('stopped'), !!s.paused && !stopSeen);
+  show($('stopbar'), !!s.paused && stopSeen);
+  if (s.paused) {
+    const mine = s.paused.by === you.id;
+    text($('stopwho'), mine ? 'You stopped the game' : `${s.paused.name} stopped the game`);
+    text($('stopline'), mine ? 'Everyone can see where you are.' : `Check on ${s.paused.name}. The map shows where they are.`);
+    text($('stopbar'), 'Game stopped. Tap for details.');
+    show($('resume'), host || mine);
+  }
+  text($('soundbtn'), fx.sound ? 'Sound is on' : 'Sound is off');
+  text($('themebtn'), document.documentElement.classList.contains('light') ? 'Light map' : 'Dark map');
   show($('confirm'), !!you.catch);
   if (you.catch) text($('ctext'), `${you.catch.by} says they caught you`);
   show($('end'), host);
@@ -309,7 +342,7 @@ function renderGame(s, host) {
     $('rok').onclick = () => { revealed = startedAt; show($('reveal'), false); };
   }
   if (!$('panel').hidden) list($('gplayers'), s.players.map((p) => ({
-    name: p.name, note: p.status === 'out' ? `Out, ${p.reason}` : (p.role === 'seeker' ? 'Seeker' : 'Hider') + (p.connected ? '' : ', offline'), wait: !p.connected && p.status !== 'out',
+    avatar: p.avatar, name: p.name, note: p.status === 'out' ? `Out, ${p.reason}` : (p.role === 'seeker' ? 'Seeker' : 'Hider') + (p.connected ? '' : ', offline'), wait: !p.connected && p.status !== 'out',
   })));
   document.documentElement.style.setProperty('--bottom', `${$('bottom').offsetHeight}px`);
   setTeam(s);
@@ -317,29 +350,40 @@ function renderGame(s, host) {
   if (fresh) map.invalidateSize();
   if (fresh || zone.stage !== was.stage) fitZone(); // zoom in as the zone gets smaller
 
-  // Sounds and vibration on changes only.
-  if (was.phase && was.phase !== s.phase) buzz([520, 660, 880], [200, 100, 200, 100, 400]);
-  else if (you.catch && !was.catch) buzz([900, 700, 900, 700, 900], [500, 150, 500, 150, 500]);
-  else if (was.role === 'hider' && you.role === 'seeker') buzz([600, 400, 800], [300, 100, 300]);
-  else if (was.status === 'active' && out) buzz([500, 350, 220], [800]);
-  else if (you.target && you.target.id !== was.target) buzz([880, 1100], [120, 60, 120]);
-  else if (s.flash.on && !was.flash && !out) buzz([740], [150]);
-  else if (zone.state === 'shrink' && was.zone === 'hold') buzz([440, 440], [300, 100, 300]);
+  // Sounds, vibration and big moments, on changes only.
+  if (!was.phase) return;
+  const quiet = you.role === 'hider' && !out && s.phase === 'seeking';
+  if (s.paused && !was.paused) fx.play('stop');
+  else if (was.paused && !s.paused) { fx.play('release', quiet); fx.moment('Game on'); }
+  else if (s.phase === 'hiding' && was.phase !== 'hiding') fx.play('reveal');
+  else if (s.phase === 'seeking' && was.phase === 'hiding') {
+    fx.play('release', quiet);
+    if (you.role === 'seeker') fx.moment('Go find them', '', 'vis'); else fx.moment('Seekers are out', 'Stay hidden', 'red');
+  } else if (you.catch && !was.catch) fx.play('ask');
+  else if (was.role === 'hider' && you.role === 'seeker') { fx.play('caught'); fx.moment('Caught', 'You are a seeker now', 'vis'); }
+  else if (was.status === 'active' && out) { fx.play('caught'); fx.moment('You are out', you.reason, 'red'); }
+  else if (you.catches > was.catches) { fx.play('gotcha'); fx.moment('Got them', '', 'vis'); }
+  else if (zone.state === 'shrink' && was.zone === 'hold') { fx.play('shrink', quiet); fx.moment('Zone is shrinking', 'Get to the dashed circle', 'red'); }
+  else if (zone.state === 'last' && was.zone === 'shrink') { fx.play('shrink', quiet); fx.moment('Last circle', 'No more flashes', 'hide'); }
+  else if (you.target && you.target.id !== was.target) fx.play('close');
+  else if (s.flash.on && !was.flash && !out) { fx.play('flash', quiet); if (you.role === 'hider') fx.moment('They can see you', 'For 10 seconds', 'red'); }
 }
-let revealed = null;
+let revealed = null, follow = null, stopSeen = false;
 const joinNames = (n) => (n.length < 2 ? n.join('') : `${n.slice(0, -1).join(', ')} and ${n.at(-1)}`);
 function seekerLine(s) {
   const n = s.players.filter((p) => p.role === 'seeker' && p.status === 'active').map((p) => p.name);
   return n.length ? `${n.length > 1 ? 'Seekers' : 'Seeker'}: ${joinNames(n)}.` : '';
 }
 function renderOver(s, host) {
+  if (document.body.dataset.screen === 'replay') return;
   const fresh = screen('over');
   document.body.className = '';
   $('panel').hidden = true;
   text($('winner'), s.result.winner === 'hiders' ? 'Hiders win' : s.result.winner === 'seekers' ? 'Seekers win' : 'Game over');
   text($('why'), s.result.why);
   if (fresh) {
-    $('chat').hidden = true;
+    for (const id of ['chat', 'report', 'stopped', 'stopbar']) $(id).hidden = true;
+    follow = null;
     renderAwards(s);
     $('results').replaceChildren(...ranked(s).map((p) => {
       const li = document.createElement('li');
@@ -349,13 +393,22 @@ function renderOver(s, host) {
         el.append(Object.assign(document.createElement('small'), { textContent: small }));
         return el;
       };
-      li.append(cell('n', p.name, outcome(p, s)), cell('s', headline(p), `${metres(p.stats.walked)} walked`));
+      li.append(cell('n', `${AVATARS[p.avatar]} ${p.name}`, outcome(p, s)), cell('s', headline(p), `${metres(p.stats.walked)} walked`));
       return li;
     }));
   }
   show($('again'), host);
   text($('againnote'), host ? '' : 'The host can start another round.');
-  if (fresh && was.phase) buzz([523, 659, 784, 1046], [300, 100, 300, 100, 600]);
+  if (!fresh || !was.phase || was.phase === 'ended') return;
+  const me = s.players.find((p) => p.id === s.you.id);
+  const won = s.result.winner && (s.result.winner === 'hiders') === (me.startRole === 'hider');
+  fx.play(won || !s.result.winner ? 'win' : 'lose');
+  if (window.account?.user) {
+    window.account.save({
+      id: s.result.id, at: s.result.at, role: me.startRole, won: s.result.winner ? won : null, players: s.players.length,
+      catches: me.catches, hid: me.stats.hid, walked: me.stats.walked,
+    }).then(() => toast('Saved to your match history.'), () => toast('Could not save this match to your history.'));
+  }
 }
 // ---- match results ----
 const metres = (m) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
@@ -399,7 +452,7 @@ function drawCard(s) {
   c.width = W; c.height = H;
   const font = (w, px) => { x.font = `${w} ${px}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`; };
   const fit = (t, max) => { if (x.measureText(t).width <= max) return t; while (t && x.measureText(`${t}…`).width > max) t = t.slice(0, -1); return `${t}…`; };
-  x.fillStyle = '#13231d'; x.fillRect(0, 0, W, H);
+  x.fillStyle = '#0c1613'; x.fillRect(0, 0, W, H);
   x.strokeStyle = '#ff4a3d'; x.lineWidth = 26; x.beginPath(); x.arc(W - 20, 40, 230, 0, 7); x.stroke();
   x.fillStyle = '#f3f7f2'; font(800, 128); x.fillText($('winner').textContent, 72, 210);
   x.fillStyle = '#b7cbc1'; font(500, 40); x.fillText(fit(s.result.why, 700), 72, 280);
@@ -413,7 +466,7 @@ function drawCard(s) {
   const rows = ranked(s), shown = rows.slice(0, rows.length > 7 ? 6 : 7);
   for (const p of shown) {
     x.fillStyle = '#2b473b'; x.fillRect(72, y - 54, W - 144, 2);
-    x.fillStyle = p.id === s.you.id ? '#e6f94f' : '#f3f7f2'; font(700, 42); x.fillText(fit(p.name, 420), 72, y);
+    x.fillStyle = p.id === s.you.id ? '#e6f94f' : '#f3f7f2'; font(700, 42); x.fillText(fit(`${AVATARS[p.avatar]} ${p.name}`, 460), 72, y);
     x.fillStyle = '#b7cbc1'; font(400, 30); x.fillText(fit(outcome(p, s), 520), 72, y + 38);
     x.textAlign = 'right';
     x.fillStyle = '#f3f7f2'; font(600, 36); x.fillText(headline(p), W - 72, y);
@@ -423,11 +476,11 @@ function drawCard(s) {
   }
   x.fillStyle = '#b7cbc1'; font(500, 32);
   if (rows.length > shown.length) x.fillText(`and ${rows.length - shown.length} more`, 72, y);
-  x.fillText(`Hide and Seek, ${location.host}`, 72, H - 56);
+  x.fillText(`Last Circle, ${location.host}`, 72, H - 56);
   return c;
 }
 $('sharecard').onclick = () => drawCard(state).toBlob(async (blob) => {
-  const file = new File([blob], 'hide-and-seek-results.png', { type: 'image/png' });
+  const file = new File([blob], 'last-circle-results.png', { type: 'image/png' });
   try {
     if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file] });
   } catch (e) { if (e.name === 'AbortError') return; }
@@ -498,6 +551,7 @@ function feed(s) {
     if (e.id <= feedSeen) continue;
     feedSeen = e.id;
     note(e.text);
+    if (was.phase === 'seeking' && e.text.includes(' was caught') && !s.you.catch) fx.moment(e.text, '', 'vis');
   }
 }
 let lastBeep = null, lastTick = null;
@@ -518,15 +572,21 @@ function clock() {
     text($('outsec'), n);
     const d = metresOut();
     text($('outtext'), d > 0 ? `Go back! The circle is ${Math.ceil(d)} m away` : 'Get back inside the circle');
-    if (n !== lastBeep) { lastBeep = n; buzz([330], [180]); }
+    if (n !== lastBeep && !s.paused) { lastBeep = n; fx.play('outside'); }
   }
   // Tick through the last 3 seconds of hiding.
   const left3 = Math.ceil((s.seekAt - now) / 1000);
-  if (s.phase === 'hiding' && left3 <= 3 && left3 > 0 && left3 !== lastTick) buzz([600], [80]);
+  if (s.phase === 'hiding' && left3 <= 3 && left3 > 0 && left3 !== lastTick) fx.play('tick');
   lastTick = left3;
   if (you.catch) text($('csec'), secs(you.catch.until - now));
 }
 setInterval(clock, 200);
+// Heartbeat: vibration only, because a sound would give the hider away.
+(function heartbeat() {
+  const level = state && !state.paused && document.body.dataset.screen === 'game' ? state.you.danger : 0;
+  if (level) navigator.vibrate?.([45, 90, 30]);
+  setTimeout(heartbeat, [700, 1400, 800, 420][level]);
+})();
 
 // ---- buttons ----
 const patch = (p) => send({ type: 'settings', patch: p });
@@ -538,26 +598,36 @@ function myName() {
   store.set('hs-name', n);
   return n;
 }
-$('create').onclick = () => { const name = myName(); if (name) { startGps(); enter({ type: 'create', name }); } };
+$('create').onclick = () => { const name = myName(); if (name) { startGps(); enter({ type: 'create', name, avatar }); } };
 $('join').onclick = () => {
   const name = myName(), code = $('joincode').value.replace(/\D/g, '');
   if (!name) return;
   if (code.length !== 6) { toast('Enter the 6-digit room code.'); $('joincode').focus(); return; }
-  startGps(); enter({ type: 'join', name, code });
+  startGps(); enter({ type: 'join', name, code, avatar });
 };
-$('share').onclick = async () => {
-  const url = `${location.origin}/?room=${state.code}`;
+const inviteUrl = () => `${location.origin}/?room=${state.code}`;
+$('share').onclick = () => {
+  const qr = qrcode(0, 'M');
+  qr.addData(inviteUrl()); qr.make();
+  $('qr').innerHTML = qr.createSvgTag({ cellSize: 8, margin: 32, scalable: true });
+  text($('invitehost'), location.host); text($('invitecode'), state.code);
+  $('invite').hidden = false;
+};
+$('closeinvite').onclick = () => { $('invite').hidden = true; };
+$('sendlink').onclick = async () => {
+  const url = inviteUrl();
   try {
-    if (navigator.share) await navigator.share({ title: 'Hide and Seek', text: `Join my game. Room code ${state.code}`, url });
+    if (navigator.share) await navigator.share({ title: 'Last Circle', text: `Join my Last Circle game. Room code ${state.code}`, url });
     else { await navigator.clipboard.writeText(url); toast('Invite link copied.'); }
   } catch (e) { if (e.name !== 'AbortError') toast(`Share this link: ${url}`); }
 };
+for (const b of document.querySelectorAll('#presets button')) b.onclick = () => patch(PRESETS[b.dataset.preset]);
 for (const b of document.querySelectorAll('#places [data-lat]')) b.onclick = () => patch({ center: { lat: +b.dataset.lat, lng: +b.dataset.lng } });
 $('here').onclick = () => (lastFix ? patch({ center: { lat: lastFix.lat, lng: lastFix.lng } }) : toast('Still looking for your GPS.'));
 $('settings').onchange = (e) => {
   const { key } = e.target.dataset, v = e.target.value;
   e.target.blur();
-  patch({ [key]: key === 'mode' ? v : Number(v) });
+  patch({ [key]: key === 'mode' ? v : key === 'danger' ? v === 'true' : Number(v) });
 };
 let startTimer = null;
 $('start').onclick = () => {
@@ -595,5 +665,131 @@ function twoTaps(btn, ask, go) {
 twoTaps($('end'), 'Tap again to end the game', () => send({ type: 'end' }));
 for (const b of document.querySelectorAll('.leave')) twoTaps(b, 'Tap again to leave', () => { $('panel').hidden = true; if (!send({ type: 'leave' })) goHome(); });
 $('again').onclick = () => send({ type: 'again' });
+
+// Spectating
+$('watchnext').onclick = () => {
+  const ids = state.players.filter((p) => p.status === 'active' && p.loc).map((p) => p.id);
+  follow = ids[(ids.indexOf(follow) + 1) % ids.length] ?? null;
+  if (map.getZoom() < 18) map.setZoom(18);
+  render();
+};
+$('watchall').onclick = () => { follow = null; fitZone(); render(); };
+map.on('dragstart', () => { follow = null; });
+
+// Options
+$('soundbtn').onclick = () => { fx.setSound(!fx.sound); render(); if (fx.sound) fx.play('close'); };
+$('themebtn').onclick = () => { store.set('hs-map', document.documentElement.classList.toggle('light') ? 'light' : 'dark'); render(); };
+document.documentElement.classList.toggle('light', store.get('hs-map') === 'light');
+
+// Emergency stop and reports
+twoTaps($('stopgame'), 'Tap again to stop the game', () => { $('panel').hidden = true; send({ type: 'stop' }); });
+$('resume').onclick = () => send({ type: 'unpause' });
+$('stopmap').onclick = () => {
+  stopSeen = true; render();
+  const p = state.players.find((q) => q.id === state.paused?.by);
+  if (p?.loc) map.setView(p.loc, 18);
+};
+$('stopbar').onclick = () => { stopSeen = false; render(); };
+$('openreport').onclick = () => {
+  $('rabout').replaceChildren(...state.players.filter((p) => p.id !== state.you.id).map((p) => new Option(p.name, p.id)));
+  $('rnote').value = ''; $('report').hidden = false;
+};
+$('rcancel').onclick = () => { $('report').hidden = true; };
+$('rsend').onclick = () => send({ type: 'report', about: $('rabout').value, reason: $('rreason').value, note: $('rnote').value });
+$('openreplay').onclick = () => send({ type: 'replay' });
+
+// Player picture
+let avatar = Number(store.get('hs-avatar') ?? Math.floor(Math.random() * AVATARS.length));
+$('avatars').append(...AVATARS.map((a, i) => {
+  const b = Object.assign(document.createElement('button'), { type: 'button', textContent: a });
+  b.setAttribute('role', 'radio'); b.setAttribute('aria-label', `Picture ${i + 1}`);
+  b.onclick = () => { avatar = i; store.set('hs-avatar', i); pickAvatar(); };
+  return b;
+}));
+function pickAvatar() { [...$('avatars').children].forEach((b, i) => b.setAttribute('aria-checked', String(i === avatar))); }
+pickAvatar();
+
+// How to play
+const RED = '#ff4a3d', VIS = '#e6f94f', HIDE = '#6fe3b1';
+const GUIDE = [
+  ['Hide before time runs out', 'Seekers are picked at random and everyone sees who they are. Hiders get a head start to find a spot.',
+    `<circle cx="100" cy="100" r="86" fill="none" stroke="${RED}" stroke-width="7"/><circle cx="58" cy="74" r="11" fill="${HIDE}"/><circle cx="136" cy="62" r="11" fill="${HIDE}"/><circle cx="122" cy="142" r="11" fill="${HIDE}"/><circle cx="92" cy="104" r="14" fill="${VIS}"/>`],
+  ['Stay inside the circle', 'It keeps shrinking towards the dashed one. Step outside and you have 30 seconds to get back.',
+    `<circle cx="100" cy="100" r="86" fill="none" stroke="${RED}" stroke-width="7"/><circle cx="116" cy="112" r="44" fill="none" stroke="#f3f7f2" stroke-width="5" stroke-dasharray="11 9"/><path d="M44 48 82 84M82 84V64M82 84H62" fill="none" stroke="${HIDE}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`],
+  ['Don’t get caught', 'Seekers see every hider for 10 seconds each 1:30. When one reaches you, confirm it on your phone. If any hider lasts to the end, hiders win.',
+    `<circle cx="76" cy="100" r="17" fill="${VIS}"/><circle cx="140" cy="100" r="17" fill="${HIDE}"/><circle cx="76" cy="100" r="38" fill="none" stroke="${VIS}" stroke-width="5" opacity=".7"/><circle cx="76" cy="100" r="64" fill="none" stroke="${VIS}" stroke-width="4" opacity=".35"/>`],
+  ['Check your GPS', 'Go outside, turn on precise location and allow it when asked. Keep the screen on while you play, and always watch for traffic.',
+    `<path d="M100 178s-56-58-56-98a56 56 0 0 1 112 0c0 40-56 98-56 98Z" fill="none" stroke="${VIS}" stroke-width="9" stroke-linejoin="round"/><circle cx="100" cy="80" r="19" fill="${RED}"/>`],
+];
+let step = 0;
+function guide(i) {
+  step = i;
+  const [title, body, art] = GUIDE[i], last = i === GUIDE.length - 1;
+  $('guide').querySelector('svg').innerHTML = art; // fixed drawings above, never player text
+  text($('gtitle'), title); text($('gtext'), body);
+  text($('gnext'), last ? 'Start playing' : 'Next');
+  show($('gcheck'), last); show($('gskip'), !last);
+  text($('gcheck'), 'Check my GPS');
+  $('guide').hidden = false;
+}
+function closeGuide() { $('guide').hidden = true; store.set('hs-guide', 'seen'); }
+$('howto').onclick = () => guide(0);
+$('gnext').onclick = () => (step < GUIDE.length - 1 ? guide(step + 1) : closeGuide());
+$('gskip').onclick = closeGuide;
+$('gcheck').onclick = () => {
+  if (!navigator.geolocation) return text($('gtext'), 'This browser has no location support. Try Chrome or Safari.');
+  text($('gcheck'), 'Checking');
+  navigator.geolocation.getCurrentPosition(({ coords: { accuracy } }) => {
+    const m = Math.round(accuracy);
+    text($('gcheck'), 'Check again');
+    text($('gtext'), m <= 20 ? `Your GPS is good, accurate to about ${m} m.` : `Your GPS is only accurate to about ${m} m. Go outside, away from tall buildings, and turn on precise location.`);
+  }, (e) => {
+    text($('gcheck'), 'Check again');
+    text($('gtext'), e.code === 1 ? 'Location is blocked. Allow it for this site in your browser settings.' : 'No GPS signal yet. Go outside and try again.');
+  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+};
+if (!store.get('hs-guide') && !token) guide(0);
+
+// Signing in and match history. Guests never need any of this.
+window.addEventListener('load', () => {
+  if (!window.account?.enabled) return;
+  $('account').hidden = false;
+  window.account.onChange(() => {
+    const u = window.account.user;
+    show($('signin'), !u); show($('signinnote'), !u); show($('signedin'), !!u);
+    if (u) { text($('username'), u.name); if (!$('name').value) $('name').value = u.name.split(' ')[0].slice(0, 16); }
+  });
+});
+$('signin').onclick = () => window.account.signIn().catch((e) => {
+  if (!/closed-by-user|cancelled/.test(e.code)) toast('Google sign-in did not work. Open this page in Chrome or Safari and try again.');
+});
+$('signout').onclick = () => window.account.signOut();
+$('history').onclick = async () => {
+  let games;
+  try { games = await window.account.history(); } catch { return toast('Could not load your history. Try again.'); }
+  const sum = (f) => games.reduce((n, g) => n + (f(g) || 0), 0);
+  $('totals').replaceChildren(...[
+    [String(games.length), games.length === 1 ? 'game' : 'games'], [String(sum((g) => g.won === true)), 'won'],
+    [String(sum((g) => g.catches)), 'caught'], [metres(sum((g) => g.walked)), 'walked'],
+  ].map(([n, l]) => {
+    const d = document.createElement('div');
+    d.append(Object.assign(document.createElement('strong'), { textContent: n }), Object.assign(document.createElement('span'), { textContent: l }));
+    return d;
+  }));
+  $('pastlist').replaceChildren(...games.map((g) => {
+    const li = document.createElement('li'), n = Object.assign(document.createElement('span'), { className: 'n', textContent: g.won === null ? 'Ended early' : g.won ? 'Won' : 'Lost' });
+    n.append(Object.assign(document.createElement('small'), { textContent: `${g.role === 'seeker' ? 'Seeker' : 'Hider'}, ${g.players} players, ${new Date(g.at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` }));
+    li.append(n, Object.assign(document.createElement('span'), { className: 's', textContent: g.role === 'seeker' ? `${g.catches} caught` : `${mmss(g.hid)} hidden` }));
+    return li;
+  }));
+  screen('past');
+};
+$('pastback').onclick = () => screen('home');
+let clearAsked = null;
+$('pastclear').onclick = async () => {
+  if (!clearAsked) { text($('pastclear'), 'Tap again to delete everything'); clearAsked = setTimeout(() => { clearAsked = null; text($('pastclear'), 'Delete my history'); }, 3000); return; }
+  clearTimeout(clearAsked); clearAsked = null; text($('pastclear'), 'Delete my history');
+  try { await window.account.clear(); screen('home'); toast('Your history is deleted.'); } catch { toast('Could not delete your history. Try again.'); }
+};
 
 connect();
