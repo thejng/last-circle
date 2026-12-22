@@ -5,7 +5,7 @@
 const crypto = require('node:crypto');
 
 const DELHI = { south: 28.40, north: 28.89, west: 76.83, east: 77.35 };
-const MAX_PLAYERS = 10;
+const MAX_PLAYERS = 24;
 const CATCH_RANGE_M = 15;
 const CATCH_GPS_SLACK_M = 10; // extra range allowed when the phones report poor accuracy
 const CATCH_REPLY_MS = 20_000; // no answer in this time counts as caught
@@ -19,13 +19,13 @@ const DEFAULTS = {
   startWidth: 300, endWidth: 50,
   outsideSec: 30, flashEverySec: 90, flashForSec: 10,
   mode: 'out', // 'out': caught hiders are out. 'convert': they become seekers.
-  seekers: 1,
+  seekers: 0, // 0 = automatic, by number of players
   center: { lat: 28.7508, lng: 77.1163 },
 };
 
 const LIMITS = {
   hideSec: [15, 900], holdSec: [15, 1800], shrinkSec: [10, 600], shrinks: [1, 8],
-  startWidth: [60, 3000], endWidth: [20, 1000], seekers: [1, 5],
+  startWidth: [60, 3000], endWidth: [20, 1000], seekers: [0, 8],
 };
 
 const rad = (d) => (d * Math.PI) / 180;
@@ -40,6 +40,8 @@ function offset(p, metres, angle) {
     lng: p.lng + (metres * Math.sin(angle)) / (111320 * Math.cos(rad(p.lat))),
   };
 }
+// 2 seekers from 4 players, 3 from 8, 4 from 12, and so on. With 2 or 3 players, 1.
+function autoSeekers(n) { return n < 4 ? 1 : Math.floor(n / 4) + 1; }
 // Give players the benefit of GPS error, up to 20 m.
 function outside(loc, zone) { return distance(loc, zone) - Math.min(loc.acc, 20) > zone.r; }
 function cleanName(s) {
@@ -142,7 +144,7 @@ class Room {
     const missing = this.players.filter((q) => !q.connected || !q.loc || now - q.loc.at > 60_000);
     if (missing.length) throw new GameError(`Waiting for GPS from ${missing.map((q) => q.name).join(', ')}.`);
 
-    const count = Math.min(n - 1, this.settings.seekers);
+    const count = Math.min(n - 1, this.settings.seekers || autoSeekers(n));
     const order = [...this.players];
     for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(this.random() * (i + 1));
@@ -344,6 +346,7 @@ class Room {
     const zone = this.zone(now);
     return {
       now, code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
+      autoSeekers: autoSeekers(this.players.length), maxPlayers: MAX_PLAYERS,
       you: {
         id: me.id, name: me.name, role: me.role, status: me.status, reason: me.reason, catches: me.catches,
         code: this.playing && me.role === 'hider' && me.status === 'active' ? me.code : null,
@@ -364,4 +367,4 @@ class Room {
   }
 }
 
-module.exports = { Room, GameError, DEFAULTS, DELHI, distance, offset };
+module.exports = { Room, GameError, DEFAULTS, DELHI, distance, offset, autoSeekers };

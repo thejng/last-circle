@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Room, distance, offset } = require('../game');
+const { Room, distance, offset, autoSeekers } = require('../game');
 
 // Small seeded generator, so a failing round can be repeated.
 function seeded(seed) {
@@ -25,18 +25,26 @@ function run(room, from, to, place = (p, now) => room.zone(now)) {
   }
 }
 
-test('one seeker for the whole game by default, and caught hiders are out', () => {
+test('seekers by number of players: 2 from 4, 3 from 8, 4 from 12, and so on', () => {
+  const expected = { 2: 1, 3: 1, 4: 2, 7: 2, 8: 3, 11: 3, 12: 4, 15: 4, 16: 5, 24: 7 };
+  for (const [n, count] of Object.entries(expected)) {
+    assert.equal(autoSeekers(+n), count);
+    assert.equal(setup(+n, { seekers: 0 }).seekers.length, count);
+  }
+});
+
+test('by default caught hiders are out, and the starting seekers stay the same', () => {
   const room = new Room('123456', 0, seeded(3));
   const ps = ['A', 'B', 'C', 'D', 'E'].map((n) => room.addPlayer(n, 0));
   for (const p of ps) room.setLocation(p, { ...room.settings.center, acc: 5 }, 0);
   room.start(ps[0], 0);
-  const [s] = room.active('seeker'), [h] = room.active('hider');
-  assert.equal(room.active('seeker').length, 1);
-  assert.equal(room.view(h, 0).players.find((p) => p.role === 'seeker').name, s.name, 'everyone knows the seeker');
+  const seekers = room.active('seeker'), [h] = room.active('hider');
+  assert.equal(seekers.length, 2);
+  assert.deepEqual(room.view(h, 0).players.filter((p) => p.role === 'seeker').map((p) => p.name), seekers.map((s) => s.name), 'everyone knows the seekers');
   run(room, 0, 91 * S);
-  room.catchByCode(s, h.code, 91 * S);
+  room.catchByCode(seekers[0], h.code, 91 * S);
   assert.equal(h.status, 'out');
-  assert.deepEqual(room.active('seeker'), [s]);
+  assert.deepEqual(room.active('seeker'), seekers);
 });
 
 test('the host can pick more seekers, and the job moves around between rounds', () => {

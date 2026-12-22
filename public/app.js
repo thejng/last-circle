@@ -241,7 +241,7 @@ function renderLobby(s, host) {
   document.body.className = '';
   feedSeen = 0;
   text($('code'), s.code);
-  text($('count'), `${s.players.length} of 10`);
+  text($('count'), `${s.players.length} of ${s.maxPlayers}`);
   show($('gpswarn'), !!gpsError); text($('gpswarn'), gpsError || '');
   list($('players'), s.players.map((p) => ({
     name: p.name + (p.id === s.you.id ? ' (you)' : ''),
@@ -257,6 +257,7 @@ function renderLobby(s, host) {
     if (![...el.options].some((o) => o.value === v)) el.add(new Option(v, v));
     el.value = v;
   }
+  text(document.querySelector('[data-key=seekers] option'), `Automatic (${s.autoSeekers})`);
   const t = s.settings, total = t.hideSec + t.shrinks * (t.holdSec + t.shrinkSec) + t.holdSec;
   text($('length'), `The dashed circle on the map is the next zone. A full game lasts up to ${mmss(total * 1000)} minutes. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
   drawLobbyMap(t, host);
@@ -265,9 +266,9 @@ function renderLobby(s, host) {
   $('start').disabled = n < 2 || waiting > 0;
   if (!startTimer) text($('start'), 'Start game');
   text($('startnote'), !host ? 'The host will start the game. Keep this page open with your screen on.'
-    : n < 2 ? 'Invite friends. You can start with 2 players, but 4 to 10 is best.'
+    : n < 2 ? 'Invite friends. You can start with 2 players, but 4 or more is best.'
     : waiting ? 'Everyone needs GPS before you can start.'
-    : s.players.some((p) => p.away) ? 'Anyone outside the circle has to get inside before the seeker is released.' : 'Everyone is ready.');
+    : s.players.some((p) => p.away) ? 'Anyone outside the circle has to get inside before the seekers are released.' : 'Everyone is ready.');
 }
 function renderGame(s, host) {
   const you = s.you, out = you.status === 'out';
