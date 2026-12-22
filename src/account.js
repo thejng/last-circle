@@ -1,6 +1,6 @@
 // Google sign-in and saved match history. Built into public/account.js with: npm run build
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithCredential, signInWithPopup, signOut } from 'firebase/auth';
 import { collection, deleteDoc, doc, getDocs, getFirestore, limit, orderBy, query, setDoc } from 'firebase/firestore/lite';
 
 const config = window.FIREBASE_CONFIG;
@@ -12,7 +12,10 @@ window.account = {
   enabled: !!config,
   get user() { return user && { name: user.displayName || 'Player' }; },
   onChange(fn) { listeners.add(fn); fn(); },
-  signIn: () => signInWithPopup(auth, new GoogleAuthProvider()),
+  // Google blocks its sign-in page inside apps, so the Android app supplies a Google ID token instead.
+  signIn: async () => (window.nativeGoogleSignIn
+    ? signInWithCredential(auth, GoogleAuthProvider.credential(await window.nativeGoogleSignIn()))
+    : signInWithPopup(auth, new GoogleAuthProvider())),
   signOut: () => signOut(auth),
   // The match id is the document name, so saving the same match twice changes nothing.
   save: ({ id, ...match }) => setDoc(doc(matches(), id), match),

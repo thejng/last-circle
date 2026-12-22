@@ -34,6 +34,18 @@ for (const f of ['app.js', 'fx.js', 'replay.js', 'account.js', 'firebase-config.
 for (const f of ['leaflet.js', 'leaflet.css']) serve(`/${f}`, leaflet, f);
 serve('/qrcode.js', path.dirname(require.resolve('qrcode-generator')), path.basename(require.resolve('qrcode-generator')));
 
+// Lets invite links open in the Android app. The fingerprint belongs to the key that signs the app.
+files.set('/.well-known/assetlinks.json', (() => {
+  const body = Buffer.from(JSON.stringify([{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: {
+      namespace: 'android_app', package_name: 'com.lastcircle.app',
+      sha256_cert_fingerprints: ['BE:48:FE:91:C7:5F:3E:78:9E:27:8B:BD:10:2B:DA:DC:6D:11:86:26:10:C9:69:02:48:42:19:F1:3A:A6:8D:92'],
+    },
+  }]));
+  return { type: 'application/json', body, zipped: null, etag: '"assetlinks-1"' };
+})());
+
 const HEADERS = {
   'Cache-Control': 'no-cache',
   'X-Content-Type-Options': 'nosniff',
