@@ -107,6 +107,7 @@ tiles().addTo(map);
 const shade = L.polygon([], { stroke: false, fillColor: '#ff2d1f', fillOpacity: 0.34, interactive: false }).addTo(map);
 const edge = L.circle([0, 0], { radius: 1, color: '#e0190c', weight: 4, fill: false, interactive: false }).addTo(map);
 const nextRing = L.circle([0, 0], { radius: 1, color: '#13231d', weight: 4, dashArray: '9 8', fill: false, interactive: false });
+const wayBack = L.polyline([], { color: '#13231d', weight: 5, dashArray: '2 9', interactive: false }).addTo(map);
 const pins = new Map();
 
 function ring(c, r) {
@@ -152,6 +153,18 @@ function fitZone() {
   const top = $('top').offsetHeight, bottom = $('bottom').offsetHeight;
   map.fitBounds(L.latLngBounds(ring(z, z.r)), { paddingTopLeft: [16, top + 16], paddingBottomRight: [16, bottom + 16] });
 }
+// How far outside the zone I am, by my own latest position. Negative means inside.
+function metresOut() {
+  const z = state?.zone, me = z && state.players.find((p) => p.id === state.you.id)?.loc;
+  return me ? map.distance(me, z) - z.r : null;
+}
+function drawWayBack(s) {
+  const me = s.players.find((p) => p.id === s.you.id)?.loc, z = s.zone, d = metresOut();
+  if (!me || s.you.status === 'out' || !(d > 0)) return void wayBack.setLatLngs([]);
+  const k = d / (d + z.r);
+  wayBack.setLatLngs([me, [me.lat + (z.lat - me.lat) * k, me.lng + (z.lng - me.lng) * k]]);
+}
+$('showzone').onclick = fitZone;
 $('recentre').onclick = () => {
   const me = state?.players.find((p) => p.id === state.you.id);
   if (me?.loc) map.setView(me.loc, Math.max(map.getZoom(), 17)); else fitZone();
@@ -232,8 +245,8 @@ function renderLobby(s, host) {
   show($('gpswarn'), !!gpsError); text($('gpswarn'), gpsError || '');
   list($('players'), s.players.map((p) => ({
     name: p.name + (p.id === s.you.id ? ' (you)' : ''),
-    note: [p.id === s.hostId && 'Host', !p.connected ? 'Disconnected' : p.gps ? 'Ready' : 'Waiting for GPS'].filter(Boolean).join(', '),
-    wait: !p.connected || !p.gps,
+    note: [p.id === s.hostId && 'Host', !p.connected ? 'Disconnected' : !p.gps ? 'Waiting for GPS' : p.away ? 'Outside the circle' : 'Ready'].filter(Boolean).join(', '),
+    wait: !p.connected || !p.gps || p.away,
     button: host && p.id !== s.you.id ? { label: 'Remove', go: () => send({ type: 'kick', id: p.id }) } : null,
   })));
   show($('places'), host);
@@ -244,18 +257,17 @@ function renderLobby(s, host) {
     if (![...el.options].some((o) => o.value === v)) el.add(new Option(v, v));
     el.value = v;
   }
-  text(document.querySelector('[data-key=seekers] option'), `Automatic (${s.autoSeekers})`);
   const t = s.settings, total = t.hideSec + t.shrinks * (t.holdSec + t.shrinkSec) + t.holdSec;
   text($('length'), `The dashed circle on the map is the next zone. A full game lasts up to ${mmss(total * 1000)} minutes. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
   drawLobbyMap(t, host);
   const n = s.players.length, waiting = s.players.filter((p) => !p.connected || !p.gps).length;
   show($('start'), host);
   $('start').disabled = n < 2 || waiting > 0;
-  text($('start'), n < 4 ? 'Start practice game' : 'Start game');
+  if (!startTimer) text($('start'), 'Start game');
   text($('startnote'), !host ? 'The host will start the game. Keep this page open with your screen on.'
-    : n < 2 ? 'Invite friends. A real game needs 4 players, and 2 is enough to practise.'
+    : n < 2 ? 'Invite friends. You can start with 2 players, but 4 to 10 is best.'
     : waiting ? 'Everyone needs GPS before you can start.'
-    : n < 4 ? 'With fewer than 4 players there is only 1 seeker.' : 'Everyone is ready.');
+    : s.players.some((p) => p.away) ? 'Anyone outside the circle has to get inside before the seeker is released.' : 'Everyone is ready.');
 }
 function renderGame(s, host) {
   const you = s.you, out = you.status === 'out';
@@ -264,8 +276,8 @@ function renderGame(s, host) {
   document.body.className = [out ? 'watching' : you.role, zone.state === 'shrink' ? 'shrinking' : ''].join(' ').trim();
   text($('role'), out ? 'You are out' : you.role === 'seeker' ? 'You are a seeker' : 'You are a hider');
   text($('hint'), out ? `${you.reason[0].toUpperCase()}${you.reason.slice(1)}. You can watch everyone.`
-    : s.phase === 'hiding' ? (you.role === 'seeker' ? 'Wait here and don’t look.' : 'Go hide inside the circle.')
-    : you.role === 'hider' ? 'Stay inside the red circle.'
+    : you.role === 'hider' ? `${s.phase === 'hiding' ? 'Go hide' : 'Stay'} inside the red circle. ${seekerLine(s)}`
+    : s.phase === 'hiding' ? 'Stay here and don’t look.'
     : you.target ? `${you.target.name} is close.` : 'Get close to a hider to catch them.');
   show($('mycode'), !!you.code); text($('mycode').querySelector('strong'), you.code || '');
   const seeking = s.phase === 'seeking' && you.role === 'seeker' && !out;
@@ -275,11 +287,22 @@ function renderGame(s, host) {
   show($('confirm'), !!you.catch);
   if (you.catch) text($('ctext'), `${you.catch.by} says they caught you`);
   show($('end'), host);
+  // Everyone sees who the seeker is as the game starts.
+  const startedAt = s.seekAt - s.settings.hideSec * 1000;
+  show($('reveal'), s.phase === 'hiding' && revealed !== startedAt && serverNow() - startedAt < 7000);
+  if (!$('reveal').hidden) {
+    const names = s.players.filter((p) => p.role === 'seeker' && p.id !== you.id).map((p) => p.name);
+    text($('rwho'), you.role === 'seeker' ? (names.length ? 'You are a seeker' : 'You are the seeker') : `${joinNames(names)} ${names.length > 1 ? 'are the seekers' : 'is the seeker'}`);
+    text($('rwhat'), you.role === 'seeker'
+      ? `${names.length ? `So ${names.length > 1 ? 'are' : 'is'} ${joinNames(names)}. ` : ''}Look away. Hiders have ${mmss(s.settings.hideSec * 1000)} to hide.`
+      : `You are a hider. You have ${mmss(s.settings.hideSec * 1000)} to hide inside the red circle.`);
+    $('rok').onclick = () => { revealed = startedAt; show($('reveal'), false); };
+  }
   if (!$('panel').hidden) list($('gplayers'), s.players.map((p) => ({
     name: p.name, note: p.status === 'out' ? `Out, ${p.reason}` : (p.role === 'seeker' ? 'Seeker' : 'Hider') + (p.connected ? '' : ', offline'), wait: !p.connected && p.status !== 'out',
   })));
   document.documentElement.style.setProperty('--bottom', `${$('bottom').offsetHeight}px`);
-  drawZone(zone); drawPins(s); feed(s); clock();
+  drawZone(zone); drawPins(s); drawWayBack(s); feed(s); clock();
   if (fresh) map.invalidateSize();
   if (fresh || zone.stage !== was.stage) fitZone(); // zoom in as the zone gets smaller
 
@@ -291,6 +314,12 @@ function renderGame(s, host) {
   else if (you.target && you.target.id !== was.target) buzz([880, 1100], [120, 60, 120]);
   else if (s.flash.on && !was.flash && !out) buzz([740], [150]);
   else if (zone.state === 'shrink' && was.zone === 'hold') buzz([440, 440], [300, 100, 300]);
+}
+let revealed = null;
+const joinNames = (n) => (n.length < 2 ? n.join('') : `${n.slice(0, -1).join(', ')} and ${n.at(-1)}`);
+function seekerLine(s) {
+  const n = s.players.filter((p) => p.role === 'seeker' && p.status === 'active').map((p) => p.name);
+  return n.length ? `${n.length > 1 ? 'Seekers' : 'Seeker'}: ${joinNames(n)}.` : '';
 }
 function renderOver(s, host) {
   const fresh = screen('over');
@@ -317,7 +346,7 @@ function feed(s) {
     setTimeout(() => el.remove(), 7000);
   }
 }
-let lastBeep = null;
+let lastBeep = null, lastTick = null;
 function clock() {
   const s = state;
   if (!s?.zone) return;
@@ -333,8 +362,14 @@ function clock() {
   if (you.outUntil !== null) {
     const n = secs(you.outUntil - now);
     text($('outsec'), n);
+    const d = metresOut();
+    text($('outtext'), d > 0 ? `Go back! The circle is ${Math.ceil(d)} m away` : 'Get back inside the circle');
     if (n !== lastBeep) { lastBeep = n; buzz([330], [180]); }
   }
+  // Tick through the last 3 seconds of hiding.
+  const left3 = Math.ceil((s.seekAt - now) / 1000);
+  if (s.phase === 'hiding' && left3 <= 3 && left3 > 0 && left3 !== lastTick) buzz([600], [80]);
+  lastTick = left3;
   if (you.catch) text($('csec'), secs(you.catch.until - now));
 }
 setInterval(clock, 200);
@@ -370,7 +405,18 @@ $('settings').onchange = (e) => {
   e.target.blur();
   patch({ [key]: key === 'mode' ? v : Number(v) });
 };
-$('start').onclick = () => send({ type: 'start' });
+let startTimer = null;
+$('start').onclick = () => {
+  const away = state.players.filter((p) => p.away);
+  if (away.length && !startTimer) {
+    text($('start'), 'Tap again to start anyway');
+    toast(`Outside the circle: ${away.map((p) => (p.id === state.you.id ? 'you' : p.name)).join(', ')}.`);
+    startTimer = setTimeout(() => { startTimer = null; text($('start'), 'Start game'); }, 4000);
+    return;
+  }
+  clearTimeout(startTimer); startTimer = null;
+  send({ type: 'start' });
+};
 $('catch').onclick = () => { if (state.you.target) { send({ type: 'catch', id: state.you.target.id }); toast(`Waiting for ${state.you.target.name} to answer.`); } };
 $('codeform').onsubmit = (e) => {
   e.preventDefault();

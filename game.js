@@ -18,14 +18,14 @@ const DEFAULTS = {
   hideSec: 90, holdSec: 300, shrinkSec: 60, shrinks: 4,
   startWidth: 300, endWidth: 50,
   outsideSec: 30, flashEverySec: 90, flashForSec: 10,
-  mode: 'convert', // 'convert': caught hiders become seekers. 'out': they are out.
-  seekers: 0, // 0 = automatic
+  mode: 'out', // 'out': caught hiders are out. 'convert': they become seekers.
+  seekers: 1,
   center: { lat: 28.7508, lng: 77.1163 },
 };
 
 const LIMITS = {
   hideSec: [15, 900], holdSec: [15, 1800], shrinkSec: [10, 600], shrinks: [1, 8],
-  startWidth: [60, 3000], endWidth: [20, 1000], seekers: [0, 5],
+  startWidth: [60, 3000], endWidth: [20, 1000], seekers: [1, 5],
 };
 
 const rad = (d) => (d * Math.PI) / 180;
@@ -40,10 +40,8 @@ function offset(p, metres, angle) {
     lng: p.lng + (metres * Math.sin(angle)) / (111320 * Math.cos(rad(p.lat))),
   };
 }
-function autoSeekers(n) {
-  if (n < 4) return 1; // practice round
-  return Math.max(2, Math.floor(n / 4));
-}
+// Give players the benefit of GPS error, up to 20 m.
+function outside(loc, zone) { return distance(loc, zone) - Math.min(loc.acc, 20) > zone.r; }
 function cleanName(s) {
   return String(s ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, 16);
 }
@@ -140,16 +138,18 @@ class Room {
     this.needHost(p);
     if (this.phase !== 'lobby') throw new GameError('The game has already started.');
     const n = this.players.length;
-    if (n < 2) throw new GameError('You need at least 2 players, or 4 for a real game.');
+    if (n < 2) throw new GameError('You need at least 2 players, so invite a friend first.');
     const missing = this.players.filter((q) => !q.connected || !q.loc || now - q.loc.at > 60_000);
     if (missing.length) throw new GameError(`Waiting for GPS from ${missing.map((q) => q.name).join(', ')}.`);
 
-    const count = Math.min(n - 1, this.settings.seekers || autoSeekers(n));
+    const count = Math.min(n - 1, this.settings.seekers);
     const order = [...this.players];
     for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(this.random() * (i + 1));
       [order[i], order[j]] = [order[j], order[i]];
     }
+    // Whoever was a seeker last round goes to the back, so the job moves around.
+    order.sort((a, b) => (a.startRole === 'seeker') - (b.startRole === 'seeker'));
     const codes = new Set();
     order.forEach((q, i) => {
       let code;
@@ -298,8 +298,7 @@ class Room {
       if (now - p.loc.at > GPS_LOST_OUT_MS) { this.knockOut(p, now, 'phone lost GPS or connection'); continue; }
       if (p.catch && now >= p.catch.until) { this.caught(p, this.byId(p.catch.by), now); if (!this.playing) return; continue; }
       if (this.phase !== 'seeking') continue;
-      const outside = distance(p.loc, zone) - Math.min(p.loc.acc, 20) > zone.r;
-      if (!outside) p.outsideSince = null;
+      if (!outside(p.loc, zone)) p.outsideSince = null;
       else if (p.outsideSince === null) p.outsideSince = now;
       else if (now - p.outsideSince >= this.settings.outsideSec * 1000) this.knockOut(p, now, 'stayed outside the zone');
     }
@@ -345,7 +344,6 @@ class Room {
     const zone = this.zone(now);
     return {
       now, code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
-      autoSeekers: autoSeekers(this.players.length),
       you: {
         id: me.id, name: me.name, role: me.role, status: me.status, reason: me.reason, catches: me.catches,
         code: this.playing && me.role === 'hider' && me.status === 'active' ? me.code : null,
@@ -357,6 +355,7 @@ class Room {
         id: p.id, name: p.name, connected: p.connected, role: p.role, startRole: p.startRole ?? null,
         status: p.status, reason: p.reason, catches: p.catches,
         gps: !!p.loc && now - p.loc.at < 60_000,
+        away: this.phase === 'lobby' && !!p.loc && outside(p.loc, { ...this.settings.center, r: this.settings.startWidth / 2 }),
         loc: p.loc && sees(p) ? { lat: p.loc.lat, lng: p.loc.lng, acc: p.loc.acc } : null,
       })),
       zone, flash, seekAt: this.seekAt ?? null, endAt: this.endAt ?? null, result: this.result ?? null,
@@ -365,4 +364,4 @@ class Room {
   }
 }
 
-module.exports = { Room, GameError, DEFAULTS, DELHI, distance, offset, autoSeekers };
+module.exports = { Room, GameError, DEFAULTS, DELHI, distance, offset };

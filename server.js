@@ -24,6 +24,8 @@ const files = {
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (url === '/health') return res.end('ok');
+  // Check this before updating the site: an update ends every running game.
+  if (url === '/status') return res.end(JSON.stringify({ rooms: rooms.size, playing: [...rooms.values()].filter((r) => r.playing).length }));
   const file = files[url];
   if (!file || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404); return res.end('Not found'); }
   res.writeHead(200, {

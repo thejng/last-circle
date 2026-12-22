@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Room, distance, offset, autoSeekers } = require('../game');
+const { Room, distance, offset } = require('../game');
 
 // Small seeded generator, so a failing round can be repeated.
 function seeded(seed) {
@@ -12,7 +12,7 @@ const S = 1000;
 function setup(n = 4, patch = {}, seed = 1) {
   const room = new Room('123456', 0, seeded(seed));
   const ps = Array.from({ length: n }, (_, i) => room.addPlayer(`P${i}`, 0));
-  room.updateSettings(ps[0], patch);
+  room.updateSettings(ps[0], { seekers: 2, mode: 'convert', ...patch });
   for (const p of ps) room.setLocation(p, { ...room.settings.center, acc: 5 }, 0);
   room.start(ps[0], 0);
   return { room, ps, seekers: room.active('seeker'), hiders: room.active('hider') };
@@ -25,10 +25,35 @@ function run(room, from, to, place = (p, now) => room.zone(now)) {
   }
 }
 
-test('seeker numbers follow the rules', () => {
-  assert.deepEqual([4, 5, 7, 8, 10].map(autoSeekers), [2, 2, 2, 2, 2]);
-  assert.equal(autoSeekers(12), 3);
-  for (let n = 4; n <= 10; n++) assert.equal(setup(n).seekers.length, 2);
+test('one seeker for the whole game by default, and caught hiders are out', () => {
+  const room = new Room('123456', 0, seeded(3));
+  const ps = ['A', 'B', 'C', 'D', 'E'].map((n) => room.addPlayer(n, 0));
+  for (const p of ps) room.setLocation(p, { ...room.settings.center, acc: 5 }, 0);
+  room.start(ps[0], 0);
+  const [s] = room.active('seeker'), [h] = room.active('hider');
+  assert.equal(room.active('seeker').length, 1);
+  assert.equal(room.view(h, 0).players.find((p) => p.role === 'seeker').name, s.name, 'everyone knows the seeker');
+  run(room, 0, 91 * S);
+  room.catchByCode(s, h.code, 91 * S);
+  assert.equal(h.status, 'out');
+  assert.deepEqual(room.active('seeker'), [s]);
+});
+
+test('the host can pick more seekers, and the job moves around between rounds', () => {
+  assert.equal(setup(6, { seekers: 3 }).seekers.length, 3);
+  assert.equal(setup(2, { seekers: 5 }).seekers.length, 1, 'at least one hider');
+  const { room, ps, seekers } = setup(4, { seekers: 1 });
+  room.end(ps[0], S); room.again(ps[0], S); room.start(ps[0], S);
+  assert.notEqual(room.active('seeker')[0], seekers[0]);
+});
+
+test('the lobby shows who is outside the circle', () => {
+  const room = new Room('123456', 0);
+  const [a, b] = [room.addPlayer('A', 0), room.addPlayer('B', 0)];
+  room.setLocation(a, { ...room.settings.center, acc: 5 }, 0);
+  room.setLocation(b, { ...offset(room.settings.center, 500, 0), acc: 5 }, 0);
+  assert.deepEqual(room.view(a, 0).players.map((p) => p.away), [false, true]);
+  assert.equal(room.view(a, 0).players[1].loc, null, 'but not where they are');
 });
 
 test('timing: 1:30 hide, 5 min hold, 1 min shrink, repeated, then a last zone', () => {

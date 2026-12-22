@@ -65,9 +65,10 @@ body[data-screen=game] { overflow: hidden; }
 body.shrinking #clock, body.shrinking #phase { color: #ff8d83; }
 #outside { position: absolute; top: calc(96px + env(safe-area-inset-top)); left: 12px; right: 12px; background: var(--red); color: #1d0502; border-radius: 16px; padding: 12px 18px; display: flex; align-items: center; gap: 16px; font-weight: 800; font-size: 20px; line-height: 1.15; }
 #outside strong { font-size: 60px; line-height: 1; min-width: 70px; }
-#feed { position: absolute; left: 12px; right: 76px; bottom: calc(var(--bottom, 200px) + 12px); pointer-events: none; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+#feed { position: absolute; left: 12px; right: 84px; bottom: calc(var(--bottom, 200px) + 12px); pointer-events: none; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 #feed div { background: rgba(19, 35, 29, .92); border-radius: 10px; padding: 7px 12px; font-size: 15px; }
-#recentre { position: absolute; right: 12px; bottom: calc(var(--bottom, 200px) + 12px); width: 52px; padding: 0; background: var(--night); }
+#mapbtns { position: absolute; right: 12px; bottom: calc(var(--bottom, 200px) + 24px); display: grid; gap: 8px; }
+#mapbtns button { width: 60px; padding: 0; background: var(--night); }
 #bottom { position: absolute; left: 0; right: 0; bottom: 0; background: var(--night); padding: 14px 18px calc(6px + env(safe-area-inset-bottom)); }
 .who { display: flex; flex-direction: column; }
 #role { font-size: 24px; line-height: 1.2; }
@@ -78,11 +79,17 @@ body.seeker #role { color: var(--vis); } body.hider #role { color: var(--hide); 
 body.hider .who { padding-right: 110px; }
 #catch { min-height: 66px; font-size: 21px; }
 #codeform { margin-top: 12px; }
-#panel, #confirm { position: absolute; inset: 0; background: var(--night); padding: calc(28px + env(safe-area-inset-top)) 20px 28px; overflow: auto; z-index: 5; }
+#panel, #confirm, #reveal { position: absolute; inset: 0; background: var(--night); padding: calc(28px + env(safe-area-inset-top)) 20px 28px; overflow: auto; z-index: 5; }
 #confirm { background: var(--vis); color: #18210a; display: flex; flex-direction: column; justify-content: center; z-index: 6; }
 #confirm strong { font-size: 40px; line-height: 1.05; letter-spacing: -.02em; }
 #confirm button { background: transparent; border-color: #18210a; color: #18210a; min-height: 64px; }
 #confirm button.primary { background: #18210a; color: var(--vis); }
+#reveal { display: flex; flex-direction: column; justify-content: center; z-index: 5; }
+#reveal strong { font-size: clamp(44px, 14vw, 68px); line-height: .98; letter-spacing: -.03em; overflow-wrap: anywhere; }
+#reveal p { font-size: 20px; color: var(--mist); margin: 18px 0; }
+body.hider #reveal strong { color: var(--hide); }
+body.seeker #reveal { background: var(--vis); } body.seeker #reveal strong { color: #18210a; } body.seeker #reveal p { color: #3b4715; }
+body.seeker #rok { background: #18210a; border-color: #18210a; color: var(--vis); }
 #results { margin-bottom: 20px; }
 #toast { position: fixed; z-index: 3000; left: 16px; right: 16px; top: calc(16px + env(safe-area-inset-top)); margin: auto; max-width: 480px; background: var(--paper); color: #15211b; border-radius: 12px; padding: 14px 16px; font-weight: 600; }
 #offline { position: fixed; z-index: 2900; left: 0; right: 0; top: 0; background: #ffb29f; color: #2b0a05; text-align: center; font-weight: 700; padding: 6px; }
