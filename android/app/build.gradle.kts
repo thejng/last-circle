@@ -10,8 +10,8 @@ android {
         applicationId = "com.lastcircle.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         buildConfigField("String", "SITE", "\"https://hide-and-seek-cxf9.onrender.com\"")
         // The web client of the Firebase project. It is public: the website shows it to every visitor.
         buildConfigField("String", "GOOGLE_CLIENT_ID", "\"156290621214-fm73ecmvb5d9kp4l72dk3nidbjiaql9g.apps.googleusercontent.com\"")

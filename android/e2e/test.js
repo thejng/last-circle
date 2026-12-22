@@ -67,7 +67,8 @@ const notes = () => adb('shell', 'dumpsys', 'notification', '--noredact');
   const bot = new WebSocket('ws://localhost:3000/ws');
   await new Promise((r) => bot.on('open', r));
   bot.send(JSON.stringify({ type: 'join', name: 'Bot', code, avatar: 1 }));
-  setInterval(() => bot.send(JSON.stringify({ type: 'loc', lat: 28.75085, lng: 77.1163, acc: 5 })), 1500);
+  const botAt = { lat: 28.75085, lng: 77.1163 };
+  setInterval(() => bot.send(JSON.stringify({ type: 'loc', ...botAt, acc: 5 })), 1000);
   await until('both ready', () => room.players.length === 2 && room.players.every((p) => p.loc));
   const [me, other] = ['Phone', 'Bot'].map((n) => room.players.find((p) => p.name === n));
   Object.assign(room.settings, { hideSec: 15, holdSec: 600, shrinkSec: 60, shrinks: 1 });
@@ -106,10 +107,12 @@ const notes = () => adb('shell', 'dumpsys', 'notification', '--noredact');
   ok(`the app reconnects by itself while locked (${((Date.now() - before) / 1000).toFixed(1)} s)`);
 
   // ---- a seeker claims a catch while locked ----
-  bot.send(JSON.stringify({ type: 'loc', lat: spot.lat, lng: spot.lng, acc: 5 }));
-  await wait(1200);
+  Object.assign(botAt, spot);
+  await wait(2500);
   bot.send(JSON.stringify({ type: 'catch', id: me.id }));
-  await until('catch alert', () => notes().includes('says they caught you'), 10_000);
+  await until('the claim', () => me.catch, 5000);
+  // The dump hides the words but shows how long they are.
+  await until('catch alert', () => /says they caught you/.test(notes()) || notes().includes(`String [length=${'Bot says they caught you'.length}]`), 10_000);
   ok('a locked phone gets an alert when a seeker claims a catch');
   adb('shell', 'input', 'keyevent', '224');
   await wait(1500);

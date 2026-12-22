@@ -11,13 +11,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.Location
+import android.location.LocationManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationListenerCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -28,6 +32,7 @@ import com.google.android.gms.location.Priority
 /** Reads GPS while the player is in a room, also with the phone locked, and shows the match as a notification. */
 class GameService : Service() {
     private lateinit var fused: FusedLocationProviderClient
+    private lateinit var locations: LocationManager
     private lateinit var notes: NotificationManager
     private var wake: PowerManager.WakeLock? = null
     private var shown: Game? = null
@@ -35,11 +40,43 @@ class GameService : Service() {
     private val idleStop = Runnable { stopSelf() }
     private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
-            val fix = result.lastLocation ?: return
-            Session.lastFix = fix
-            if (BuildConfig.DEBUG) android.util.Log.d("LastCircle", "fix ${fix.latitude} to page: ${Session.onFix != null}")
-            Session.onFix?.invoke(fix)
+            fusedAt = SystemClock.elapsedRealtime()
+            deliver(result.lastLocation ?: return, "fused")
         }
+    }
+    // Google Play services gives the best positions but can go quiet, so the phone's own GPS fills any silence.
+    private val gps = LocationListenerCompat { fix -> if (SystemClock.elapsedRealtime() - fusedAt > QUIET_MS) deliver(fix, "gps") }
+    private var fusedAt = 0L
+    private var fixAt = 0L
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (SystemClock.elapsedRealtime() - maxOf(fusedAt, fixAt) > STALLED_MS) listen()
+            main.postDelayed(this, STALLED_MS)
+        }
+    }
+
+    private fun deliver(fix: Location, from: String) {
+        fixAt = SystemClock.elapsedRealtime()
+        if (BuildConfig.DEBUG) android.util.Log.d("LastCircle", "fix ${fix.latitude} from $from")
+        Session.lastFix = fix
+        Session.onFix?.invoke(fix)
+    }
+
+    @SuppressLint("MissingPermission") // checked in start()
+    private fun listen() {
+        if (BuildConfig.DEBUG) android.util.Log.d("LastCircle", "listening for positions")
+        silence()
+        val every = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1500).setMinUpdateIntervalMillis(1000).build()
+        try {
+            fused.requestLocationUpdates(every, callback, Looper.getMainLooper())
+            if (LocationManager.GPS_PROVIDER in locations.allProviders) {
+                locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1500, 0f, gps, Looper.getMainLooper())
+            }
+        } catch (e: SecurityException) { stopSelf() } // permission taken away during the match
+    }
+    private fun silence() {
+        fused.removeLocationUpdates(callback)
+        locations.removeUpdates(gps)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -47,6 +84,7 @@ class GameService : Service() {
     override fun onCreate() {
         super.onCreate()
         fused = LocationServices.getFusedLocationProviderClient(this)
+        locations = getSystemService(LocationManager::class.java)
         notes = getSystemService(NotificationManager::class.java)
         notes.createNotificationChannel(NotificationChannel(MATCH, "Match in progress", NotificationManager.IMPORTANCE_LOW))
         // Silent on purpose: a sound would give a hiding player away. The game page does the vibrating.
@@ -55,7 +93,6 @@ class GameService : Service() {
         )
     }
 
-    @SuppressLint("MissingPermission") // checked in start()
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             ServiceCompat.startForeground(this, MATCH_ID, matchNote(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
@@ -65,8 +102,8 @@ class GameService : Service() {
         }
         if (Session.service == null) {
             Session.service = this
-            val every = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1500).setMinUpdateIntervalMillis(1000).build()
-            fused.requestLocationUpdates(every, callback, Looper.getMainLooper())
+            listen()
+            main.postDelayed(watchdog, STALLED_MS)
         }
         update()
         return START_NOT_STICKY
@@ -151,8 +188,8 @@ class GameService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) = stopSelf() // swiped away from recent apps
 
     override fun onDestroy() {
-        fused.removeLocationUpdates(callback)
-        main.removeCallbacks(idleStop)
+        silence()
+        main.removeCallbacksAndMessages(null)
         holdCpu(false)
         notes.cancel(ALERT_ID)
         if (Session.service === this) Session.service = null
@@ -164,6 +201,8 @@ class GameService : Service() {
         private const val ALERTS = "alerts"
         private const val MATCH_ID = 1
         private const val ALERT_ID = 2
+        private const val QUIET_MS = 4000L
+        private const val STALLED_MS = 15_000L
         private const val IDLE_MS = 10 * 60_000L
 
         fun allowed(c: Context) =
