@@ -15,4 +15,10 @@ sleep 40
 adb exec-out screencap -p > $OUT/7-release.png
 adb logcat -d > $OUT/release-logcat.txt
 adb shell pidof com.lastcircle.app
-! grep -q "FATAL EXCEPTION" $OUT/release-logcat.txt
+if grep -q "FATAL EXCEPTION" $OUT/release-logcat.txt; then exit 1; fi
+# The page must really be there, not the "can't reach" screen.
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null
+adb exec-out cat /sdcard/ui.xml > $OUT/release-ui.xml
+if grep -q "reach the game" $OUT/release-ui.xml; then exit 1; fi
+grep -q "Hide before time runs out" $OUT/release-ui.xml
+echo "ok - the release build starts offline and connects by itself"

@@ -197,16 +197,16 @@ class MainActivity : ComponentActivity() {
             failed = false; page = null; setWatching(false)
         }
         override fun onPageCommitVisible(view: WebView, url: String) { if (!failed) cover.visibility = View.GONE }
-        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) { if (request.isForMainFrame) fail() }
-        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) { if (request.isForMainFrame) fail() }
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) { if (request.isForMainFrame) fail(error.description.toString()) }
+        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) { if (request.isForMainFrame) fail("error ${response.statusCode}") }
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             root.removeView(view); view.destroy(); web = null; page = null
             openPage("$site/")
             return true
         }
-        private fun fail() {
+        private fun fail(why: String) {
             failed = true
-            showCover("Can't reach the game. Check your internet connection.", true)
+            showCover("Can't reach the game. Check your internet connection.\n\n$why", true)
             main.removeCallbacks(retryLater)
             main.postDelayed(retryLater, 5000)
         }

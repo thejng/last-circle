@@ -4,6 +4,7 @@ on:
     branches: [android-app]
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
+concurrency: { group: android, cancel-in-progress: true }
 permissions:
   contents: write
 jobs:
