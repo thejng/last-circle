@@ -44,7 +44,9 @@ const notes = () => adb('shell', 'dumpsys', 'notification', '--noredact');
 (async () => {
   adb('reverse', 'tcp:3000', 'tcp:3000');
   adb('shell', 'settings', 'put', 'secure', 'location_mode', '3');
-  for (const p of ['ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'POST_NOTIFICATIONS']) adb('shell', 'pm', 'grant', APP, `android.permission.${p}`);
+  const permissions = ['ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION'];
+  if (Number(adb('shell', 'getprop', 'ro.build.version.sdk')) >= 33) permissions.push('POST_NOTIFICATIONS');
+  for (const p of permissions) adb('shell', 'pm', 'grant', APP, `android.permission.${p}`);
   adb('logcat', '-c');
   adb('shell', 'am', 'start', '-W', '-n', `${APP}/.MainActivity`);
   setInterval(walk, 2000);
