@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { WebSocketServer } = require('ws');
 const { Room, GameError } = require('./game');
+const terrain = require('./terrain');
 
 const PORT = process.env.PORT || 3000;
 const ROOM_IDLE_MS = 30 * 60_000;
@@ -107,6 +108,24 @@ function dropSeat(player, notice) {
   if (seat?.ws) { seat.ws.seat = null; send(seat.ws, { type: 'left', notice }); }
 }
 
+// Load building and road shapes for the room's area. If that fails, circles are placed at random.
+function loadMap(room, wait = 0) {
+  const { center, startWidth } = room.settings, key = `${center.lat},${center.lng},${startWidth}`;
+  if (room.mapKey === key) return room.checkGround();
+  room.mapKey = key;
+  room.terrain = null;
+  room.mapState = 'loading';
+  room.mapReady = (async () => {
+    await new Promise((r) => setTimeout(r, wait)); // the host may still be moving the circle
+    if (room.mapKey !== key) return;
+    let shapes = null;
+    try { shapes = await terrain.load(center, startWidth / 2); } catch (err) { console.error('Map shapes did not load:', err.message); }
+    if (room.mapKey !== key || room.phase !== 'lobby') return;
+    if (shapes) room.setTerrain(shapes); else { room.mapState = 'missing'; room.mapKey = null; }
+    push(room);
+  })();
+}
+
 // Slow down anyone guessing room codes.
 const misses = new Map();
 function tooManyMisses(ip) { return (misses.get(ip) || 0) >= 20; }
@@ -118,6 +137,7 @@ const actions = {
     const room = new Room(newCode(), now);
     const player = room.addPlayer(m.name, now, m.avatar);
     rooms.set(room.code, room);
+    loadMap(room);
     sit(ws, room, player);
   },
   join(ws, m, now) {
@@ -134,8 +154,12 @@ const actions = {
 };
 const seated = {
   loc: (r, p, m, now) => r.setLocation(p, m, now),
-  settings: (r, p, m) => r.updateSettings(p, m.patch),
-  start: (r, p, m, now) => r.start(p, now),
+  settings: (r, p, m) => { r.updateSettings(p, m.patch); loadMap(r, 700); },
+  start: async (r, p) => {
+    if (r.mapState === 'loading') await Promise.race([r.mapReady, new Promise((done) => setTimeout(done, 5000))]);
+    r.start(p, Date.now());
+    push(r);
+  },
   catch: (r, p, m, now) => r.tryCatch(p, m.id, now),
   answer: (r, p, m, now) => r.answerCatch(p, m.yes === true, now),
   code: (r, p, m, now) => r.catchByCode(p, m.code, now),
@@ -170,6 +194,10 @@ wss.on('connection', (ws, req) => {
     try { m = JSON.parse(data); } catch { return; }
     if (!m || typeof m !== 'object') return;
     const now = Date.now();
+    const fail = (err) => {
+      if (!(err instanceof GameError)) console.error(err);
+      send(ws, { type: 'error', text: err instanceof GameError ? err.message : 'Something went wrong. Try again.' });
+    };
     try {
       if (Object.hasOwn(actions, m.type)) {
         if (ws.seat) return;
@@ -178,13 +206,10 @@ wss.on('connection', (ws, req) => {
       } else if (Object.hasOwn(seated, m.type) && ws.seat) {
         const { room, player } = ws.seat;
         room.touchedAt = now;
-        seated[m.type](room, player, m, now);
+        seated[m.type](room, player, m, now)?.catch?.(fail);
         if (!['loc', 'replay', 'report'].includes(m.type)) push(room); // positions go out with the next tick
       }
-    } catch (err) {
-      if (!(err instanceof GameError)) console.error(err);
-      send(ws, { type: 'error', text: err instanceof GameError ? err.message : 'Something went wrong. Try again.' });
-    }
+    } catch (err) { fail(err); }
   });
   ws.on('close', () => {
     if (!ws.seat) return;

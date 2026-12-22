@@ -181,6 +181,7 @@ function drawLobbyMap(s, host) {
   if (!lobbyMap) {
     lobbyMap = L.map('lobbymap', { scrollWheelZoom: false });
     tiles().addTo(lobbyMap);
+    lobbyMap.attributionControl.addAttribution('<a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a>');
     lobbyRing = L.circle(s.center, { radius: s.startWidth / 2, color: '#e0190c', weight: 4, fillColor: '#e0190c', fillOpacity: 0.08 });
     lobbyPin = L.circleMarker(s.center, { radius: 5, color: '#e0190c', fillOpacity: 1 });
     lobbyMap.on('click', (e) => {
@@ -280,6 +281,12 @@ function renderLobby(s, host) {
   text(document.querySelector('[data-key=seekers] option'), `Automatic (${s.autoSeekers})`);
   const t = s.settings, total = t.hideSec + t.shrinks * (t.holdSec + t.shrinkSec) + t.holdSec;
   text($('length'), `A full game lasts up to ${mmss(total * 1000)} minutes. The dashed circle on the map is the next zone. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
+  text($('mapnote'), s.map === 'loading' ? 'Checking the map for buildings and roads.'
+    : s.map === 'missing' ? 'Building and road shapes didn’t load, so circles can land anywhere. You can still play.'
+    : t.smart ? (s.map === 'tight' ? 'There isn’t much open ground here, so the last circle may touch a building or road. Try moving the area or making it wider.'
+      : s.map === 'sparse' ? 'Few buildings are mapped here, so circles aim for parks and fields. Check that the area suits you.'
+      : 'Circles move towards open ground, away from buildings, main roads, railways and water.')
+    : 'Circles can land on buildings, for playing indoors too. Main roads, railways and water are still avoided where possible.');
   drawLobbyMap(t, host);
   const n = s.players.length, waiting = s.players.filter((p) => !p.connected || !p.gps).length;
   show($('start'), host);
@@ -627,7 +634,7 @@ $('here').onclick = () => (lastFix ? patch({ center: { lat: lastFix.lat, lng: la
 $('settings').onchange = (e) => {
   const { key } = e.target.dataset, v = e.target.value;
   e.target.blur();
-  patch({ [key]: key === 'mode' ? v : key === 'danger' ? v === 'true' : Number(v) });
+  patch({ [key]: key === 'mode' ? v : ['danger', 'smart'].includes(key) ? v === 'true' : Number(v) });
 };
 let startTimer = null;
 $('start').onclick = () => {

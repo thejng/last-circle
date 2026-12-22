@@ -23,6 +23,7 @@ const DEFAULTS = {
   outsideSec: 30, flashEverySec: 90, flashForSec: 10,
   mode: 'out', // 'out': caught hiders are out. 'convert': they become seekers.
   seekers: 0, // 0 = automatic, by number of players
+  smart: true, // circles avoid buildings
   danger: true, // hiders feel a heartbeat when a seeker is near
   center: { lat: 28.7508, lng: 77.1163 },
 };
@@ -62,6 +63,8 @@ class Room {
     this.players = [];
     this.phase = 'lobby'; // lobby, hiding, seeking, ended
     this.hostId = null;
+    this.terrain = null; // map shapes for the current area, once loaded
+    this.mapState = 'loading'; // loading, ready, sparse (few buildings mapped), tight (little open ground) or missing
     this.events = [];
     this.eventId = 0;
     this.chat = [];
@@ -145,6 +148,7 @@ class Room {
     }
     if (['convert', 'out'].includes(patch?.mode)) s.mode = patch.mode;
     if (typeof patch?.danger === 'boolean') s.danger = patch.danger;
+    if (typeof patch?.smart === 'boolean') s.smart = patch.smart;
     const c = patch?.center;
     if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
       if (c.lat < DELHI.south || c.lat > DELHI.north || c.lng < DELHI.west || c.lng > DELHI.east) {
@@ -184,15 +188,8 @@ class Room {
       });
     });
 
-    // Every zone is fixed at the start. Each sits fully inside the one before it.
     const s = this.settings;
-    this.circles = [{ ...s.center, r: s.startWidth / 2 }];
-    for (let i = 1; i <= s.shrinks; i++) {
-      const prev = this.circles[i - 1];
-      const r = (s.startWidth / 2) * Math.pow(s.endWidth / s.startWidth, i / s.shrinks);
-      const move = (prev.r - r) * 0.98 * Math.sqrt(this.random());
-      this.circles.push({ ...offset(prev, move, this.random() * 2 * Math.PI), r });
-    }
+    this.circles = this.planCircles(); // fixed for the whole game
     this.result = null;
     this.events = [];
     this.chat = [];
@@ -226,6 +223,52 @@ class Room {
       q.deniedUntil += gap;
     }
     this.log(now, 'The game is back on');
+  }
+
+  // ---- choosing the circles ----
+  // Every circle must sit inside the one before it. With map shapes loaded, choose the last
+  // circle first, because that is where the game ends, then lead the others towards it.
+  planCircles() {
+    const s = this.settings, n = s.shrinks, first = { ...s.center, r: s.startWidth / 2 };
+    const size = (i) => first.r * Math.pow(s.endWidth / s.startWidth, i / n);
+    const near = (c, reach) => offset(c, reach * 0.98 * Math.sqrt(this.random()), this.random() * 2 * Math.PI);
+    const circles = [first];
+    if (!this.terrain) {
+      for (let i = 1; i <= n; i++) circles.push({ ...near(circles[i - 1], circles[i - 1].r - size(i)), r: size(i) });
+      return circles;
+    }
+    // Pick at random among all the good places, so the ending can't be predicted.
+    const pick = (options, r) => {
+      const scored = options.map((c) => [this.terrain.cost(c, r, s.smart), c]).sort((a, b) => a[0] - b[0]);
+      const good = scored.filter(([cost]) => cost <= scored[0][0] + 0.06);
+      return { ...good[Math.floor(this.random() * good.length)][1], r };
+    };
+    const last = pick(Array.from({ length: 500 }, () => near(first, first.r - size(n))), size(n));
+    for (let i = 1; i < n; i++) {
+      const prev = circles[i - 1], r = size(i), k = (prev.r - r) / (prev.r - last.r);
+      const options = [{ lat: prev.lat + (last.lat - prev.lat) * k, lng: prev.lng + (last.lng - prev.lng) * k }]; // always fits
+      for (let j = 0; j < 150; j++) {
+        const c = near(prev, prev.r - r);
+        if (distance(c, last) <= (r - last.r) * 0.98) options.push(c);
+      }
+      circles.push(pick(options, r));
+    }
+    return [...circles, last];
+  }
+  setTerrain(terrain) {
+    this.terrain = terrain;
+    this.checkGround();
+  }
+  // Is there anywhere good for the last circle? Shown to the host in the lobby.
+  checkGround() {
+    if (!this.terrain) return;
+    const s = this.settings, r = s.endWidth / 2, reach = (s.startWidth - s.endWidth) / 2;
+    let best = Infinity;
+    for (let i = 0; i < 250; i++) {
+      const v = this.terrain.look(offset(s.center, reach * Math.sqrt((i + 0.5) / 250), i * 2.4), r);
+      best = Math.min(best, v.hazard + v.cutOff + (s.smart ? v.building : 0));
+    }
+    this.mapState = best > 0.15 ? 'tight' : this.terrain.sparse ? 'sparse' : 'ready';
   }
 
   // ---- zone and flashes ----
@@ -462,7 +505,7 @@ class Room {
     const target = this.paused ? null : this.target(me, now);
     const zone = this.zone(now);
     return {
-      now: real, clock: now, paused: this.paused && { by: this.paused.by, name: this.paused.name },
+      now: real, clock: now, map: this.phase === 'lobby' ? this.mapState : null, paused: this.paused && { by: this.paused.by, name: this.paused.name },
       code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
       autoSeekers: autoSeekers(this.players.length), maxPlayers: MAX_PLAYERS,
       you: {
