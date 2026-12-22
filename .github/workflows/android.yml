@@ -5,7 +5,7 @@ on:
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -45,3 +45,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: test-output, path: android/e2e/out }
+      # A draft release only the repository's owner can see. It always holds the newest build.
+      - name: Keep the newest build in a draft release
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          (cd android/e2e && mkdir -p out && zip -qr /tmp/test-output.zip out)
+          gh release view app-build >/dev/null 2>&1 || gh release create app-build --draft --title "Newest Android build" --notes "Unsigned build and test screenshots, replaced by every run."
+          gh release upload app-build --clobber /tmp/test-output.zip android/app/build/outputs/apk/release/app-release-unsigned.apk
