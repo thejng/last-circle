@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#13231d">
+<title>Hide and Seek</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/leaflet.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-screen="home">
+
+<div id="map" aria-label="Game map"></div>
+
+<main id="home" class="screen">
+  <h1>Hide<br>and Seek</h1>
+  <p class="lede">Hide for real. Stay inside the circle. Last until the end.</p>
+  <label for="name">Your name</label>
+  <input id="name" maxlength="16" autocomplete="nickname" placeholder="What friends call you">
+  <label for="joincode">Room code</label>
+  <div class="row">
+    <input id="joincode" class="digits" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 digits">
+    <button id="join" class="primary">Join</button>
+  </div>
+  <button id="create" class="wide">Create a new room</button>
+  <p class="fine">Your phone will ask for your location. It is shared only with this game's server and players, and only while the page is open. Stay aware of traffic and people around you.</p>
+</main>
+
+<main id="lobby" class="screen">
+  <header class="roomhead">
+    <div><span class="tag">Room code</span><strong id="code" class="digits"></strong></div>
+    <button id="share" class="primary">Invite</button>
+  </header>
+  <p id="gpswarn" class="warn" hidden></p>
+  <section>
+    <h2>Players <span id="count"></span></h2>
+    <ul id="players"></ul>
+  </section>
+  <section>
+    <h2>Playing area</h2>
+    <div class="row chips" id="places">
+      <button data-lat="28.7508" data-lng="77.1163">DTU</button>
+      <button data-lat="28.6519" data-lng="77.1629">West Patel Nagar</button>
+      <button id="here">Where I am</button>
+    </div>
+    <div id="lobbymap"></div>
+    <p class="fine" id="maphelp"></p>
+  </section>
+  <section id="rules">
+    <h2>Rules</h2>
+    <fieldset id="settings">
+      <label>A caught hider
+        <select data-key="mode"><option value="convert">Joins seekers</option><option value="out">Is out</option></select></label>
+      <label>Seekers
+        <select data-key="seekers"><option value="0">Automatic</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+      <label>Time to hide
+        <select data-key="hideSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="90">1 min 30 sec</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option></select></label>
+      <label>Time before each shrink
+        <select data-key="holdSec"><option value="15">15 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option><option value="420">7 min</option><option value="600">10 min</option></select></label>
+      <label>Shrinking takes
+        <select data-key="shrinkSec"><option value="10">10 sec</option><option value="30">30 sec</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option></select></label>
+      <label>Number of shrinks
+        <select data-key="shrinks"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+      <label>First zone width
+        <select data-key="startWidth"><option value="100">100 m</option><option value="200">200 m</option><option value="300">300 m</option><option value="400">400 m</option><option value="600">600 m</option><option value="800">800 m</option><option value="1000">1 km</option><option value="1500">1.5 km</option></select></label>
+      <label>Last zone width
+        <select data-key="endWidth"><option value="30">30 m</option><option value="50">50 m</option><option value="80">80 m</option><option value="120">120 m</option><option value="200">200 m</option></select></label>
+    </fieldset>
+    <p class="fine" id="length"></p>
+  </section>
+  <footer>
+    <button id="start" class="primary wide">Start game</button>
+    <p id="startnote" class="fine"></p>
+    <button class="leave quiet">Leave room</button>
+  </footer>
+</main>
+
+<div id="game" class="screen">
+  <div id="top">
+    <div id="phase"></div>
+    <div id="clock" class="digits"></div>
+    <div id="sub"></div>
+  </div>
+  <div id="outside" role="alert" hidden><strong id="outsec" class="digits"></strong><span>Get back inside the circle</span></div>
+  <div id="feed" aria-live="polite"></div>
+  <button id="recentre" aria-label="Centre the map on me">Me</button>
+  <div id="bottom">
+    <div class="who"><strong id="role"></strong><span id="hint"></span></div>
+    <div id="mycode" hidden><span class="tag">Your code</span><strong class="digits"></strong></div>
+    <button id="catch" class="primary wide" hidden></button>
+    <form id="codeform" class="row" hidden>
+      <input id="codein" class="digits" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Their 4-digit code" aria-label="Hider's 4-digit code">
+      <button>Use code</button>
+    </form>
+    <button id="more" class="quiet">Players and options</button>
+  </div>
+  <div id="panel" hidden>
+    <h2>Players</h2>
+    <ul id="gplayers"></ul>
+    <button id="end" class="wide">End game for everyone</button>
+    <button class="leave wide">Leave game</button>
+    <button id="closepanel" class="primary wide">Back to the map</button>
+  </div>
+  <div id="confirm" role="alertdialog" aria-labelledby="ctext" hidden>
+    <strong id="ctext"></strong>
+    <p>No answer in <b id="csec" class="digits"></b> seconds counts as caught.</p>
+    <button id="cyes" class="primary wide">Yes, I'm caught</button>
+    <button id="cno" class="wide">No, they didn't reach me</button>
+  </div>
+</div>
+
+<main id="over" class="screen">
+  <h1 id="winner"></h1>
+  <p class="lede" id="why"></p>
+  <ul id="results"></ul>
+  <button id="again" class="primary wide">Play again</button>
+  <p id="againnote" class="fine"></p>
+  <button class="leave quiet">Leave room</button>
+</main>
+
+<div id="toast" role="status" hidden></div>
+<div id="offline" hidden>Reconnecting&hellip;</div>
+<script src="/leaflet.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

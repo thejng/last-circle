@@ -1,0 +1,368 @@
+'use strict';
+// Game rules only: no network code here, and the clock and random source are
+// passed in, so whole rounds can be tested without waiting for them.
+
+const crypto = require('node:crypto');
+
+const DELHI = { south: 28.40, north: 28.89, west: 76.83, east: 77.35 };
+const MAX_PLAYERS = 10;
+const CATCH_RANGE_M = 15;
+const CATCH_GPS_SLACK_M = 10; // extra range allowed when the phones report poor accuracy
+const CATCH_REPLY_MS = 20_000; // no answer in this time counts as caught
+const CATCH_DENIED_MS = 30_000; // after "not caught", only the code works for this long
+const GPS_FRESH_MS = 20_000;
+const GPS_LOST_OUT_MS = 120_000; // phone silent for this long: out
+const LOBBY_GONE_MS = 180_000;
+
+const DEFAULTS = {
+  hideSec: 90, holdSec: 300, shrinkSec: 60, shrinks: 4,
+  startWidth: 300, endWidth: 50,
+  outsideSec: 30, flashEverySec: 90, flashForSec: 10,
+  mode: 'convert', // 'convert': caught hiders become seekers. 'out': they are out.
+  seekers: 0, // 0 = automatic
+  center: { lat: 28.7508, lng: 77.1163 },
+};
+
+const LIMITS = {
+  hideSec: [15, 900], holdSec: [15, 1800], shrinkSec: [10, 600], shrinks: [1, 8],
+  startWidth: [60, 3000], endWidth: [20, 1000], seekers: [0, 5],
+};
+
+const rad = (d) => (d * Math.PI) / 180;
+function distance(a, b) {
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+function offset(p, metres, angle) {
+  return {
+    lat: p.lat + (metres * Math.cos(angle)) / 111320,
+    lng: p.lng + (metres * Math.sin(angle)) / (111320 * Math.cos(rad(p.lat))),
+  };
+}
+function autoSeekers(n) {
+  if (n < 4) return 1; // practice round
+  return Math.max(2, Math.floor(n / 4));
+}
+function cleanName(s) {
+  return String(s ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, 16);
+}
+
+class GameError extends Error {}
+
+class Room {
+  constructor(code, now, random = Math.random) {
+    this.code = code;
+    this.random = random;
+    this.settings = structuredClone(DEFAULTS);
+    this.players = [];
+    this.phase = 'lobby'; // lobby, hiding, seeking, ended
+    this.hostId = null;
+    this.events = [];
+    this.eventId = 0;
+    this.touchedAt = now;
+  }
+
+  // ---- people ----
+  addPlayer(name, now) {
+    if (this.phase !== 'lobby') throw new GameError('That game has already started.');
+    if (this.players.length >= MAX_PLAYERS) throw new GameError(`That room is full (${MAX_PLAYERS} players).`);
+    name = cleanName(name);
+    if (!name) throw new GameError('Enter your name first.');
+    let unique = name;
+    for (let i = 2; this.players.some((p) => p.name.toLowerCase() === unique.toLowerCase()); i++) unique = `${name} ${i}`;
+    const p = {
+      id: crypto.randomBytes(4).toString('hex'), token: crypto.randomBytes(16).toString('hex'),
+      name: unique, connected: true, seenAt: now, loc: null,
+      role: null, status: 'active', code: null, outsideSince: null, catch: null,
+      deniedUntil: 0, wrongCodes: [], reason: null, catches: 0,
+    };
+    this.players.push(p);
+    this.hostId ??= p.id;
+    this.log(now, `${p.name} joined`);
+    return p;
+  }
+  byId(id) { return this.players.find((p) => p.id === id); }
+  active(role) { return this.players.filter((p) => p.role === role && p.status === 'active'); }
+  get playing() { return this.phase === 'hiding' || this.phase === 'seeking'; }
+
+  setConnected(p, on, now) { p.connected = on; p.seenAt = now; }
+
+  leave(p, now) {
+    if (this.playing) {
+      if (p.status === 'active') this.knockOut(p, now, 'left the game');
+      p.left = true;
+    } else {
+      this.players = this.players.filter((q) => q !== p);
+      this.log(now, `${p.name} left`);
+    }
+    if (this.hostId === p.id) {
+      const rest = this.players.filter((q) => q !== p && !q.left);
+      this.hostId = (rest.find((q) => q.connected) || rest[0])?.id ?? null;
+    }
+    if (this.playing) this.checkWin(now);
+  }
+  kick(host, id, now) {
+    this.needHost(host);
+    if (this.phase !== 'lobby') throw new GameError('You can only remove players in the lobby.');
+    const p = this.byId(id);
+    if (p && p !== host) this.leave(p, now);
+    return p;
+  }
+  needHost(p) { if (p.id !== this.hostId) throw new GameError('Only the host can do that.'); }
+
+  setLocation(p, { lat, lng, acc }, now) {
+    if (![lat, lng, acc].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || acc < 0) return;
+    p.loc = { lat, lng, acc, at: now };
+  }
+
+  // ---- settings and start ----
+  updateSettings(p, patch) {
+    this.needHost(p);
+    if (this.phase !== 'lobby') throw new GameError('Settings are locked during a game.');
+    const s = structuredClone(this.settings);
+    for (const [key, [lo, hi]] of Object.entries(LIMITS)) {
+      if (Number.isFinite(patch?.[key])) s[key] = Math.min(hi, Math.max(lo, Math.round(patch[key])));
+    }
+    if (['convert', 'out'].includes(patch?.mode)) s.mode = patch.mode;
+    const c = patch?.center;
+    if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
+      if (c.lat < DELHI.south || c.lat > DELHI.north || c.lng < DELHI.west || c.lng > DELHI.east) {
+        throw new GameError('Pick a place in the Delhi area.');
+      }
+      s.center = { lat: c.lat, lng: c.lng };
+    }
+    s.endWidth = Math.min(s.endWidth, Math.round(s.startWidth * 0.8));
+    this.settings = s;
+  }
+
+  start(p, now) {
+    this.needHost(p);
+    if (this.phase !== 'lobby') throw new GameError('The game has already started.');
+    const n = this.players.length;
+    if (n < 2) throw new GameError('You need at least 2 players, or 4 for a real game.');
+    const missing = this.players.filter((q) => !q.connected || !q.loc || now - q.loc.at > 60_000);
+    if (missing.length) throw new GameError(`Waiting for GPS from ${missing.map((q) => q.name).join(', ')}.`);
+
+    const count = Math.min(n - 1, this.settings.seekers || autoSeekers(n));
+    const order = [...this.players];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(this.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    const codes = new Set();
+    order.forEach((q, i) => {
+      let code;
+      do code = String(1000 + Math.floor(this.random() * 9000)); while (codes.has(code));
+      codes.add(code);
+      Object.assign(q, {
+        role: i < count ? 'seeker' : 'hider', startRole: i < count ? 'seeker' : 'hider', status: 'active',
+        code, outsideSince: null, catch: null, deniedUntil: 0, wrongCodes: [], reason: null, catches: 0,
+      });
+    });
+
+    // Every zone is fixed at the start. Each sits fully inside the one before it.
+    const s = this.settings;
+    this.circles = [{ ...s.center, r: s.startWidth / 2 }];
+    for (let i = 1; i <= s.shrinks; i++) {
+      const prev = this.circles[i - 1];
+      const r = (s.startWidth / 2) * Math.pow(s.endWidth / s.startWidth, i / s.shrinks);
+      const move = (prev.r - r) * 0.98 * Math.sqrt(this.random());
+      this.circles.push({ ...offset(prev, move, this.random() * 2 * Math.PI), r });
+    }
+    this.result = null;
+    this.events = [];
+    this.phase = 'hiding';
+    this.seekAt = now + s.hideSec * 1000;
+    this.endAt = this.seekAt + (s.shrinks * (s.holdSec + s.shrinkSec) + s.holdSec) * 1000;
+    this.log(now, 'Hiders, go hide!');
+  }
+
+  // ---- zone and flashes ----
+  zone(now) {
+    if (!this.playing) return null;
+    const s = this.settings;
+    const pick = (c) => ({ lat: c.lat, lng: c.lng, r: c.r });
+    if (this.phase === 'hiding') return { ...pick(this.circles[0]), next: null, state: 'hiding', until: this.seekAt, stage: 0 };
+    const hold = s.holdSec * 1000, shrink = s.shrinkSec * 1000;
+    const t = now - this.seekAt;
+    const stage = Math.min(s.shrinks, Math.floor(t / (hold + shrink)));
+    const from = this.circles[stage];
+    if (stage === s.shrinks) return { ...pick(from), next: null, state: 'last', until: this.endAt, stage };
+    const to = this.circles[stage + 1];
+    const began = this.seekAt + stage * (hold + shrink);
+    if (now < began + hold) return { ...pick(from), next: pick(to), state: 'hold', until: began + hold, stage };
+    const k = (now - began - hold) / shrink;
+    const mix = (a, b) => a + (b - a) * k;
+    return {
+      lat: mix(from.lat, to.lat), lng: mix(from.lng, to.lng), r: mix(from.r, to.r),
+      next: pick(to), state: 'shrink', until: began + hold + shrink, stage,
+    };
+  }
+  flash(now) {
+    if (this.phase !== 'seeking') return { on: false, next: null };
+    const s = this.settings, every = s.flashEverySec * 1000, len = s.flashForSec * 1000;
+    const lastZoneAt = this.seekAt + s.shrinks * (s.holdSec + s.shrinkSec) * 1000;
+    if (now >= lastZoneAt) return { on: false, next: null };
+    const n = Math.floor((now - this.seekAt) / every);
+    const began = this.seekAt + n * every;
+    if (n >= 1 && now < began + len) return { on: true, until: Math.min(began + len, lastZoneAt), next: null };
+    const next = began + every;
+    return { on: false, next: next < lastZoneAt ? next : null };
+  }
+
+  // ---- catching ----
+  target(seeker, now) {
+    if (this.phase !== 'seeking' || seeker.role !== 'seeker' || seeker.status !== 'active' || !seeker.loc) return null;
+    if (now - seeker.loc.at > GPS_FRESH_MS) return null;
+    let best = null;
+    for (const h of this.active('hider')) {
+      if (!h.loc || h.catch || now < h.deniedUntil || now - h.loc.at > GPS_FRESH_MS) continue;
+      const d = distance(seeker.loc, h.loc);
+      const range = CATCH_RANGE_M + Math.min(CATCH_GPS_SLACK_M, Math.max(seeker.loc.acc, h.loc.acc) / 2);
+      if (d <= range && (!best || d < best.d)) best = { h, d };
+    }
+    return best?.h ?? null;
+  }
+  tryCatch(seeker, id, now) {
+    const h = this.byId(id);
+    this.needSeeking(seeker);
+    // Any hider in range is allowed: the nearest can change between seeing the button and pressing it.
+    if (!h || h.status !== 'active' || h.role !== 'hider') throw new GameError('That player is already caught.');
+    if (h.catch) throw new GameError(`${h.name} is already answering.`);
+    if (now < h.deniedUntil) throw new GameError(`Ask ${h.name} for their code.`);
+    const near = seeker.loc && h.loc && now - seeker.loc.at < GPS_FRESH_MS && now - h.loc.at < GPS_FRESH_MS &&
+      distance(seeker.loc, h.loc) <= CATCH_RANGE_M + CATCH_GPS_SLACK_M;
+    if (!near) throw new GameError('Too far away now. Get closer or use their code.');
+    h.catch = { by: seeker.id, until: now + CATCH_REPLY_MS };
+  }
+  answerCatch(h, yes, now) {
+    if (!h.catch || h.status !== 'active' || this.phase !== 'seeking') return;
+    const seeker = this.byId(h.catch.by);
+    h.catch = null;
+    if (yes) return this.caught(h, seeker, now);
+    h.deniedUntil = now + CATCH_DENIED_MS;
+    this.log(now, `${h.name} says not caught. Get their code to prove it.`, seeker?.id);
+  }
+  catchByCode(seeker, code, now) {
+    this.needSeeking(seeker);
+    seeker.wrongCodes = seeker.wrongCodes.filter((t) => now - t < 30_000);
+    if (seeker.wrongCodes.length >= 3) throw new GameError('Too many wrong codes. Wait 30 seconds.');
+    const h = this.active('hider').find((q) => q.code === String(code));
+    if (!h) { seeker.wrongCodes.push(now); throw new GameError('Wrong code. Check it on their phone.'); }
+    this.caught(h, seeker, now);
+  }
+  needSeeking(p) {
+    if (this.phase !== 'seeking') throw new GameError('Wait until the seekers are released.');
+    if (p.role !== 'seeker' || p.status !== 'active') throw new GameError('Only seekers can catch.');
+  }
+  caught(h, seeker, now) {
+    h.catch = null;
+    h.outsideSince = null;
+    if (seeker) seeker.catches++;
+    const by = seeker ? ` by ${seeker.name}` : '';
+    if (this.settings.mode === 'convert') {
+      h.role = 'seeker';
+      h.reason = `caught${by}`;
+      this.log(now, `${h.name} was caught${by} and is now a seeker`);
+    } else {
+      h.status = 'out';
+      h.reason = `caught${by}`;
+      this.log(now, `${h.name} was caught${by}`);
+    }
+    this.checkWin(now);
+  }
+  knockOut(p, now, reason) {
+    p.status = 'out';
+    p.reason = reason;
+    p.catch = null;
+    p.outsideSince = null;
+    this.log(now, `${p.name} is out: ${reason}`);
+  }
+
+  // ---- time ----
+  tick(now) {
+    if (this.phase === 'lobby') {
+      for (const p of [...this.players]) if (!p.connected && now - p.seenAt > LOBBY_GONE_MS) this.leave(p, now);
+      return;
+    }
+    if (!this.playing) return;
+    if (this.phase === 'hiding' && now >= this.seekAt) {
+      this.phase = 'seeking';
+      this.log(now, 'Seekers are released!');
+    }
+    if (now >= this.endAt) return this.finish(now, 'hiders', 'Time is up and hiders survived.');
+    const zone = this.zone(now);
+    for (const p of this.players) {
+      if (p.status !== 'active') continue;
+      if (now - p.loc.at > GPS_LOST_OUT_MS) { this.knockOut(p, now, 'phone lost GPS or connection'); continue; }
+      if (p.catch && now >= p.catch.until) { this.caught(p, this.byId(p.catch.by), now); if (!this.playing) return; continue; }
+      if (this.phase !== 'seeking') continue;
+      const outside = distance(p.loc, zone) - Math.min(p.loc.acc, 20) > zone.r;
+      if (!outside) p.outsideSince = null;
+      else if (p.outsideSince === null) p.outsideSince = now;
+      else if (now - p.outsideSince >= this.settings.outsideSec * 1000) this.knockOut(p, now, 'stayed outside the zone');
+    }
+    this.checkWin(now);
+  }
+  checkWin(now) {
+    if (!this.playing) return;
+    if (!this.active('hider').length) this.finish(now, 'seekers', 'No hiders are left.');
+    else if (!this.active('seeker').length) this.finish(now, 'hiders', 'No seekers are left.');
+  }
+  finish(now, winner, why) {
+    this.result = { winner, why, survivors: winner === 'hiders' ? this.active('hider').map((p) => p.name) : [] };
+    this.phase = 'ended';
+    for (const p of this.players) { p.catch = null; p.outsideSince = null; }
+    this.log(now, why);
+  }
+  end(p, now) {
+    this.needHost(p);
+    if (this.playing) this.finish(now, null, 'The host ended the game.');
+  }
+  again(p, now) {
+    this.needHost(p);
+    if (this.phase !== 'ended') return;
+    this.phase = 'lobby';
+    this.players = this.players.filter((q) => !q.left);
+    for (const q of this.players) Object.assign(q, { role: null, status: 'active', reason: null, code: null, seenAt: now });
+    this.result = null;
+    this.events = [];
+  }
+
+  log(now, text, onlyFor = null) {
+    this.events.push({ id: ++this.eventId, at: now, text, onlyFor });
+    if (this.events.length > 30) this.events.shift();
+  }
+
+  // ---- what one player is allowed to know ----
+  view(me, now) {
+    const flash = this.flash(now);
+    const seesAll = this.phase === 'ended' || (this.playing && me.status === 'out');
+    const sees = (p) => p === me || seesAll || (this.playing && me.role === 'seeker' &&
+      p.status === 'active' && (p.role === 'seeker' || flash.on));
+    const target = this.target(me, now);
+    const zone = this.zone(now);
+    return {
+      now, code: this.code, phase: this.phase, settings: this.settings, hostId: this.hostId,
+      autoSeekers: autoSeekers(this.players.length),
+      you: {
+        id: me.id, name: me.name, role: me.role, status: me.status, reason: me.reason, catches: me.catches,
+        code: this.playing && me.role === 'hider' && me.status === 'active' ? me.code : null,
+        outUntil: me.outsideSince === null ? null : me.outsideSince + this.settings.outsideSec * 1000,
+        catch: me.catch ? { by: this.byId(me.catch.by)?.name ?? 'A seeker', until: me.catch.until } : null,
+        target: target ? { id: target.id, name: target.name } : null,
+      },
+      players: this.players.map((p) => ({
+        id: p.id, name: p.name, connected: p.connected, role: p.role, startRole: p.startRole ?? null,
+        status: p.status, reason: p.reason, catches: p.catches,
+        gps: !!p.loc && now - p.loc.at < 60_000,
+        loc: p.loc && sees(p) ? { lat: p.loc.lat, lng: p.loc.lng, acc: p.loc.acc } : null,
+      })),
+      zone, flash, seekAt: this.seekAt ?? null, endAt: this.endAt ?? null, result: this.result ?? null,
+      events: this.events.filter((e) => !e.onlyFor || e.onlyFor === me.id).slice(-8).map(({ id, text }) => ({ id, text })),
+    };
+  }
+}
+
+module.exports = { Room, GameError, DEFAULTS, DELHI, distance, offset, autoSeekers };

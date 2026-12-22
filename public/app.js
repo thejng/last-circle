@@ -1,0 +1,399 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const text = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+const show = (el, on) => { el.hidden = !on; };
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* private mode */ } },
+};
+const COLOR = { hider: '#6fe3b1', seeker: '#e6f94f', out: '#b9b9b9' };
+
+let ws, state = null, skew = 0, retry = 0, replaced = false;
+let token = store.get('hs-token');
+const serverNow = () => Date.now() + skew;
+
+// ---- connection ----
+let pending = null; // a create or join waiting for the connection
+function connect() {
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws.onopen = () => {
+    retry = 0;
+    show($('offline'), false);
+    if (pending) { send(pending); pending = null; } else if (token) send({ type: 'resume', token });
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'state') { skew = m.state.now - Date.now(); state = m.state; render(); }
+    if (m.type === 'joined') { token = m.token; store.set('hs-token', token); startGps(); if (lastFix) sendFix(); }
+    if (m.type === 'left') { goHome(); if (m.notice) toast(m.notice); }
+    if (m.type === 'replaced') { replaced = true; state = null; screen('home'); toast('This game is open in another tab.'); }
+    if (m.type === 'error') toast(m.text);
+  };
+  ws.onclose = () => {
+    if (replaced) return;
+    if (state || retry > 1) show($('offline'), true);
+    setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
+  };
+}
+function send(m) {
+  if (ws?.readyState === 1) { ws.send(JSON.stringify(m)); return true; }
+  return false;
+}
+function enter(m) {
+  if (replaced) { replaced = false; pending = m; connect(); return; }
+  if (!send(m)) { pending = m; toast('Connecting…'); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  keepAwake();
+  if (watchId !== null) { stopGps(); startGps(); } // phones often pause GPS in the background
+});
+
+// ---- GPS ----
+let watchId = null, lastFix = null, lastSent = 0, gpsError = null;
+function startGps() {
+  if (watchId !== null) return;
+  if (!navigator.geolocation) { gpsError = 'This browser has no location support. Try Chrome or Safari.'; return; }
+  watchId = navigator.geolocation.watchPosition((pos) => {
+    gpsError = null;
+    lastFix = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy, at: Date.now() };
+    if (Date.now() - lastSent > 900) sendFix();
+  }, (err) => {
+    gpsError = err.code === 1
+      ? 'Location is blocked. Allow it for this site in your browser settings, then reload.'
+      : 'Looking for GPS. Go outside and turn on precise location.';
+    if (err.code === 1) stopGps();
+    if (state) render();
+  }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+}
+function stopGps() { if (watchId !== null) navigator.geolocation.clearWatch(watchId); watchId = null; }
+function sendFix() {
+  if (send({ type: 'loc', lat: lastFix.lat, lng: lastFix.lng, acc: lastFix.acc })) lastSent = Date.now();
+}
+// Some phones report nothing while you stand still, so repeat the last fix for a while.
+setInterval(() => { if (state && lastFix && Date.now() - lastSent > 5000 && Date.now() - lastFix.at < 60000) sendFix(); }, 1000);
+
+// ---- screen on, sound, vibration ----
+let lock = null, audio = null;
+async function keepAwake() {
+  if (!state || lock || !navigator.wakeLock) return;
+  try { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; }); } catch { /* low battery */ }
+}
+function unlockAudio() {
+  const A = window.AudioContext || window.webkitAudioContext;
+  if (A && !audio) audio = new A();
+  audio?.resume();
+  keepAwake();
+}
+document.addEventListener('pointerup', unlockAudio);
+function buzz(pitches, pattern) {
+  navigator.vibrate?.(pattern);
+  if (audio?.state !== 'running') return;
+  pitches.forEach((f, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.18;
+    o.frequency.value = f;
+    g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.17);
+  });
+}
+
+// ---- maps ----
+const tiles = () => L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 21, maxNativeZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+});
+const map = L.map('map', { zoomControl: false }).setView([28.7508, 77.1163], 16);
+tiles().addTo(map);
+// Everything outside the zone is shaded red: one huge shape with the zone cut out.
+const shade = L.polygon([], { stroke: false, fillColor: '#ff2d1f', fillOpacity: 0.34, interactive: false }).addTo(map);
+const edge = L.circle([0, 0], { radius: 1, color: '#e0190c', weight: 4, fill: false, interactive: false }).addTo(map);
+const nextRing = L.circle([0, 0], { radius: 1, color: '#13231d', weight: 4, dashArray: '9 8', fill: false, interactive: false });
+const pins = new Map();
+
+function ring(c, r) {
+  const pts = [];
+  for (let i = 0; i < 90; i++) {
+    const a = (i / 90) * 2 * Math.PI;
+    pts.push([c.lat + (r * Math.cos(a)) / 111320, c.lng + (r * Math.sin(a)) / (111320 * Math.cos((c.lat * Math.PI) / 180))]);
+  }
+  return pts;
+}
+function drawZone(z) {
+  if (!z) return;
+  shade.setLatLngs([[[z.lat - 3, z.lng - 3], [z.lat - 3, z.lng + 3], [z.lat + 3, z.lng + 3], [z.lat + 3, z.lng - 3]], ring(z, z.r)]);
+  edge.setLatLng(z).setRadius(z.r);
+  if (z.next) nextRing.setLatLng(z.next).setRadius(z.next.r).addTo(map); else nextRing.remove();
+}
+function drawPins(s) {
+  const keep = new Set();
+  for (const p of s.players) {
+    if (!p.loc) continue;
+    keep.add(p.id);
+    const me = p.id === s.you.id;
+    const flash = p.role === 'hider' && s.flash.on && s.you.role === 'seeker';
+    const look = `${me}|${p.role}|${p.status}|${flash}`;
+    let pin = pins.get(p.id);
+    if (!pin) { pin = { marker: L.marker([0, 0], { interactive: false, keyboard: false }).addTo(map) }; pins.set(p.id, pin); }
+    pin.marker.setLatLng(p.loc);
+    if (pin.look !== look) {
+      pin.look = look;
+      const el = document.createElement('div');
+      el.style.setProperty('--c', p.status === 'out' ? COLOR.out : COLOR[p.role]);
+      el.className = `pin${me ? ' me' : ''}${flash ? ' flash' : ''}`;
+      el.append(document.createElement('i'), Object.assign(document.createElement('b'), { textContent: me ? 'You' : p.name }));
+      pin.marker.setIcon(L.divIcon({ html: el, className: '', iconSize: [28, 28] }));
+      pin.marker.setZIndexOffset(me ? 1000 : 0);
+    }
+  }
+  for (const [id, pin] of pins) if (!keep.has(id)) { pin.marker.remove(); pins.delete(id); }
+}
+function fitZone() {
+  const z = state?.zone;
+  if (!z) return;
+  const top = $('top').offsetHeight, bottom = $('bottom').offsetHeight;
+  map.fitBounds(L.latLngBounds(ring(z, z.r)), { paddingTopLeft: [16, top + 16], paddingBottomRight: [16, bottom + 16] });
+}
+$('recentre').onclick = () => {
+  const me = state?.players.find((p) => p.id === state.you.id);
+  if (me?.loc) map.setView(me.loc, Math.max(map.getZoom(), 17)); else fitZone();
+};
+
+let lobbyMap, lobbyRing, lobbyPin, lobbyKey;
+function drawLobbyMap(s, host) {
+  if (!lobbyMap) {
+    lobbyMap = L.map('lobbymap', { scrollWheelZoom: false });
+    tiles().addTo(lobbyMap);
+    lobbyRing = L.circle(s.center, { radius: s.startWidth / 2, color: '#e0190c', weight: 4, fillColor: '#e0190c', fillOpacity: 0.08 });
+    lobbyPin = L.circleMarker(s.center, { radius: 5, color: '#e0190c', fillOpacity: 1 });
+    lobbyMap.on('click', (e) => {
+      if (state?.phase === 'lobby' && state.hostId === state.you.id) patch({ center: { lat: e.latlng.lat, lng: e.latlng.lng } });
+    });
+  }
+  text($('maphelp'), host ? 'Tap the map to move the circle anywhere in Delhi. Keep busy roads outside it.' : 'The host picks the area. The first zone is the red circle.');
+  const key = `${s.center.lat},${s.center.lng},${s.startWidth}`;
+  if (key === lobbyKey) return;
+  lobbyKey = key;
+  lobbyRing.setLatLng(s.center).setRadius(s.startWidth / 2);
+  lobbyPin.setLatLng(s.center);
+  lobbyMap.invalidateSize();
+  lobbyMap.fitBounds(L.latLngBounds(ring(s.center, s.startWidth / 2)), { padding: [14, 14] });
+  lobbyRing.addTo(lobbyMap); lobbyPin.addTo(lobbyMap);
+}
+
+// ---- helpers ----
+const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const secs = (ms) => String(Math.max(0, Math.ceil(ms / 1000)));
+let toastTimer;
+function toast(s) { text($('toast'), s); show($('toast'), true); clearTimeout(toastTimer); toastTimer = setTimeout(() => show($('toast'), false), 4000); }
+function screen(name) {
+  if (document.body.dataset.screen === name) return false;
+  document.body.dataset.screen = name;
+  window.scrollTo(0, 0);
+  return true;
+}
+function goHome() {
+  token = null; state = null; store.set('hs-token', null);
+  document.body.className = '';
+  stopGps(); lock?.release(); feedSeen = 0; lobbyKey = null;
+  screen('home');
+}
+function list(ul, rows) {
+  const key = JSON.stringify(rows.map(({ button, ...r }) => [r, button?.label]));
+  if (ul.dataset.key === key) return;
+  ul.dataset.key = key;
+  ul.replaceChildren(...rows.map((r) => {
+    const li = document.createElement('li');
+    li.append(Object.assign(document.createElement('span'), { className: 'n', textContent: r.name }),
+      Object.assign(document.createElement('span'), { className: `s${r.wait ? ' wait' : ''}`, textContent: r.note }));
+    if (r.button) {
+      const b = Object.assign(document.createElement('button'), { textContent: r.button.label });
+      b.onclick = r.button.go;
+      li.append(b);
+    }
+    return li;
+  }));
+}
+
+// ---- drawing the current state ----
+let feedSeen = 0, was = {};
+function render() {
+  const s = state, you = s.you, host = s.hostId === you.id;
+  keepAwake();
+  if (s.phase === 'lobby') renderLobby(s, host);
+  else if (s.phase === 'ended') renderOver(s, host);
+  else renderGame(s, host);
+  was = { phase: s.phase, role: you.role, status: you.status, catch: !!you.catch, target: you.target?.id, flash: s.flash.on, zone: s.zone?.state, stage: s.zone?.stage };
+}
+function renderLobby(s, host) {
+  screen('lobby');
+  document.body.className = '';
+  feedSeen = 0;
+  text($('code'), s.code);
+  text($('count'), `${s.players.length} of 10`);
+  show($('gpswarn'), !!gpsError); text($('gpswarn'), gpsError || '');
+  list($('players'), s.players.map((p) => ({
+    name: p.name + (p.id === s.you.id ? ' (you)' : ''),
+    note: [p.id === s.hostId && 'Host', !p.connected ? 'Disconnected' : p.gps ? 'Ready' : 'Waiting for GPS'].filter(Boolean).join(', '),
+    wait: !p.connected || !p.gps,
+    button: host && p.id !== s.you.id ? { label: 'Remove', go: () => send({ type: 'kick', id: p.id }) } : null,
+  })));
+  show($('places'), host);
+  $('settings').disabled = !host;
+  for (const el of document.querySelectorAll('#settings select')) {
+    const v = String(s.settings[el.dataset.key]);
+    if (document.activeElement === el) continue;
+    if (![...el.options].some((o) => o.value === v)) el.add(new Option(v, v));
+    el.value = v;
+  }
+  text(document.querySelector('[data-key=seekers] option'), `Automatic (${s.autoSeekers})`);
+  const t = s.settings, total = t.hideSec + t.shrinks * (t.holdSec + t.shrinkSec) + t.holdSec;
+  text($('length'), `The dashed circle on the map is the next zone. A full game lasts up to ${mmss(total * 1000)} minutes. Hiders flash on the seekers' map for 10 seconds every 1:30, but not in the last zone. Anyone outside the zone for 30 seconds is out.`);
+  drawLobbyMap(t, host);
+  const n = s.players.length, waiting = s.players.filter((p) => !p.connected || !p.gps).length;
+  show($('start'), host);
+  $('start').disabled = n < 2 || waiting > 0;
+  text($('start'), n < 4 ? 'Start practice game' : 'Start game');
+  text($('startnote'), !host ? 'The host will start the game. Keep this page open with your screen on.'
+    : n < 2 ? 'Invite friends. A real game needs 4 players, and 2 is enough to practise.'
+    : waiting ? 'Everyone needs GPS before you can start.'
+    : n < 4 ? 'With fewer than 4 players there is only 1 seeker.' : 'Everyone is ready.');
+}
+function renderGame(s, host) {
+  const you = s.you, out = you.status === 'out';
+  const fresh = screen('game');
+  const zone = s.zone;
+  document.body.className = [out ? 'watching' : you.role, zone.state === 'shrink' ? 'shrinking' : ''].join(' ').trim();
+  text($('role'), out ? 'You are out' : you.role === 'seeker' ? 'You are a seeker' : 'You are a hider');
+  text($('hint'), out ? `${you.reason[0].toUpperCase()}${you.reason.slice(1)}. You can watch everyone.`
+    : s.phase === 'hiding' ? (you.role === 'seeker' ? 'Wait here and don’t look.' : 'Go hide inside the circle.')
+    : you.role === 'hider' ? 'Stay inside the red circle.'
+    : you.target ? `${you.target.name} is close.` : 'Get close to a hider to catch them.');
+  show($('mycode'), !!you.code); text($('mycode').querySelector('strong'), you.code || '');
+  const seeking = s.phase === 'seeking' && you.role === 'seeker' && !out;
+  show($('catch'), seeking && !!you.target);
+  if (you.target) text($('catch'), `Catch ${you.target.name}`);
+  show($('codeform'), seeking);
+  show($('confirm'), !!you.catch);
+  if (you.catch) text($('ctext'), `${you.catch.by} says they caught you`);
+  show($('end'), host);
+  if (!$('panel').hidden) list($('gplayers'), s.players.map((p) => ({
+    name: p.name, note: p.status === 'out' ? `Out, ${p.reason}` : (p.role === 'seeker' ? 'Seeker' : 'Hider') + (p.connected ? '' : ', offline'), wait: !p.connected && p.status !== 'out',
+  })));
+  document.documentElement.style.setProperty('--bottom', `${$('bottom').offsetHeight}px`);
+  drawZone(zone); drawPins(s); feed(s); clock();
+  if (fresh) map.invalidateSize();
+  if (fresh || zone.stage !== was.stage) fitZone(); // zoom in as the zone gets smaller
+
+  // Sounds and vibration on changes only.
+  if (was.phase && was.phase !== s.phase) buzz([520, 660, 880], [200, 100, 200, 100, 400]);
+  else if (you.catch && !was.catch) buzz([900, 700, 900, 700, 900], [500, 150, 500, 150, 500]);
+  else if (was.role === 'hider' && you.role === 'seeker') buzz([600, 400, 800], [300, 100, 300]);
+  else if (was.status === 'active' && out) buzz([500, 350, 220], [800]);
+  else if (you.target && you.target.id !== was.target) buzz([880, 1100], [120, 60, 120]);
+  else if (s.flash.on && !was.flash && !out) buzz([740], [150]);
+  else if (zone.state === 'shrink' && was.zone === 'hold') buzz([440, 440], [300, 100, 300]);
+}
+function renderOver(s, host) {
+  const fresh = screen('over');
+  document.body.className = '';
+  $('panel').hidden = true;
+  text($('winner'), s.result.winner === 'hiders' ? 'Hiders win' : s.result.winner === 'seekers' ? 'Seekers win' : 'Game over');
+  text($('why'), s.result.why);
+  list($('results'), s.players.map((p) => ({
+    name: p.name,
+    note: [p.startRole === 'seeker' ? 'Seeker' : p.reason ? `Hider, ${p.reason}` : s.result.winner === 'hiders' ? 'Hider, survived' : 'Hider',
+      p.startRole === 'seeker' && p.reason, p.catches && `${p.catches} caught`].filter(Boolean).join(', '),
+  })));
+  show($('again'), host);
+  text($('againnote'), host ? '' : 'The host can start another round.');
+  if (fresh && was.phase) buzz([523, 659, 784, 1046], [300, 100, 300, 100, 600]);
+}
+function feed(s) {
+  for (const e of s.events) {
+    if (e.id <= feedSeen) continue;
+    feedSeen = e.id;
+    const el = Object.assign(document.createElement('div'), { textContent: e.text });
+    $('feed').append(el);
+    while ($('feed').children.length > 3) $('feed').firstChild.remove();
+    setTimeout(() => el.remove(), 7000);
+  }
+}
+let lastBeep = null;
+function clock() {
+  const s = state;
+  if (!s?.zone) return;
+  const now = serverNow(), z = s.zone, last = z.state === 'last';
+  text($('phase'), { hiding: s.you.role === 'seeker' ? 'Seekers go in' : 'Time left to hide', hold: 'Zone shrinks in', shrink: 'Zone is shrinking', last: 'Last zone' }[z.state]);
+  text($('clock'), mmss(z.until - now));
+  const hiders = s.players.filter((p) => p.role === 'hider' && p.status === 'active').length;
+  const left = `${hiders} ${hiders === 1 ? 'hider' : 'hiders'} left`;
+  text($('sub'), s.phase === 'hiding' ? left : last ? `${left}, no more flashes`
+    : s.flash.on ? `${left}, hiders are visible now` : s.flash.next ? `${left}, next flash ${mmss(s.flash.next - now)}` : left);
+  const you = s.you;
+  show($('outside'), you.outUntil !== null);
+  if (you.outUntil !== null) {
+    const n = secs(you.outUntil - now);
+    text($('outsec'), n);
+    if (n !== lastBeep) { lastBeep = n; buzz([330], [180]); }
+  }
+  if (you.catch) text($('csec'), secs(you.catch.until - now));
+}
+setInterval(clock, 200);
+
+// ---- buttons ----
+const patch = (p) => send({ type: 'settings', patch: p });
+$('name').value = store.get('hs-name') || '';
+$('joincode').value = (new URLSearchParams(location.search).get('room') || '').replace(/\D/g, '').slice(0, 6);
+function myName() {
+  const n = $('name').value.trim();
+  if (!n) { toast('Enter your name first.'); $('name').focus(); return null; }
+  store.set('hs-name', n);
+  return n;
+}
+$('create').onclick = () => { const name = myName(); if (name) { startGps(); enter({ type: 'create', name }); } };
+$('join').onclick = () => {
+  const name = myName(), code = $('joincode').value.replace(/\D/g, '');
+  if (!name) return;
+  if (code.length !== 6) { toast('Enter the 6-digit room code.'); $('joincode').focus(); return; }
+  startGps(); enter({ type: 'join', name, code });
+};
+$('share').onclick = async () => {
+  const url = `${location.origin}/?room=${state.code}`;
+  try {
+    if (navigator.share) await navigator.share({ title: 'Hide and Seek', text: `Join my game. Room code ${state.code}`, url });
+    else { await navigator.clipboard.writeText(url); toast('Invite link copied.'); }
+  } catch (e) { if (e.name !== 'AbortError') toast(`Share this link: ${url}`); }
+};
+for (const b of document.querySelectorAll('#places [data-lat]')) b.onclick = () => patch({ center: { lat: +b.dataset.lat, lng: +b.dataset.lng } });
+$('here').onclick = () => (lastFix ? patch({ center: { lat: lastFix.lat, lng: lastFix.lng } }) : toast('Still looking for your GPS.'));
+$('settings').onchange = (e) => {
+  const { key } = e.target.dataset, v = e.target.value;
+  e.target.blur();
+  patch({ [key]: key === 'mode' ? v : Number(v) });
+};
+$('start').onclick = () => send({ type: 'start' });
+$('catch').onclick = () => { if (state.you.target) { send({ type: 'catch', id: state.you.target.id }); toast(`Waiting for ${state.you.target.name} to answer.`); } };
+$('codeform').onsubmit = (e) => {
+  e.preventDefault();
+  const code = $('codein').value.trim();
+  if (!/^\d{4}$/.test(code)) return toast('The code has 4 digits.');
+  send({ type: 'code', code }); $('codein').value = ''; $('codein').blur();
+};
+$('cyes').onclick = () => send({ type: 'answer', yes: true });
+$('cno').onclick = () => send({ type: 'answer', yes: false });
+$('more').onclick = () => { $('panel').hidden = false; render(); };
+$('closepanel').onclick = () => { $('panel').hidden = true; };
+// Two taps for anything that ends a game, instead of a browser pop-up.
+function twoTaps(btn, ask, go) {
+  const label = btn.textContent;
+  let t = null;
+  btn.addEventListener('click', () => {
+    if (t || !state || (state.phase !== 'hiding' && state.phase !== 'seeking')) { clearTimeout(t); t = null; btn.textContent = label; return go(); }
+    btn.textContent = ask;
+    t = setTimeout(() => { t = null; btn.textContent = label; }, 3000);
+  });
+}
+twoTaps($('end'), 'Tap again to end the game', () => send({ type: 'end' }));
+for (const b of document.querySelectorAll('.leave')) twoTaps(b, 'Tap again to leave', () => { $('panel').hidden = true; if (!send({ type: 'leave' })) goHome(); });
+$('again').onclick = () => send({ type: 'again' });
+
+connect();
