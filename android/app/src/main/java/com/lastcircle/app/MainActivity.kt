@@ -42,6 +42,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -334,7 +335,7 @@ class MainActivity : ComponentActivity() {
         fun fail(code: String) = tell("reply") { put("id", id); put("error", code) }
         val option = GetSignInWithGoogleOption.Builder(BuildConfig.GOOGLE_CLIENT_ID).build()
         CredentialManager.create(this).getCredentialAsync(
-            this, GetCredentialRequest.Builder().addCredentialOption(option).build(), CancellationSignal(), mainExecutor,
+            this, GetCredentialRequest.Builder().addCredentialOption(option).build(), CancellationSignal(), ContextCompat.getMainExecutor(this),
             object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
                 override fun onResult(result: GetCredentialResponse) {
                     val c = result.credential
