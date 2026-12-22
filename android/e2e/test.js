@@ -13,7 +13,7 @@ const OUT = path.join(__dirname, 'out');
 const LOCKED_MS = 6.5 * 60_000; // browsers slow hidden pages down after 5 minutes, so stay locked for longer
 const APP = 'com.lastcircle.app';
 fs.mkdirSync(OUT, { recursive: true });
-const adb = (...a) => execFileSync('adb', a, { encoding: 'utf8' });
+const adb = (...a) => execFileSync('adb', a, { encoding: 'utf8', maxBuffer: 1e9 });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const shot = (name) => fs.writeFileSync(path.join(OUT, `${name}.png`), execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1e8 }));
 const until = async (what, f, ms = 30_000) => {
@@ -80,14 +80,20 @@ const notes = () => adb('shell', 'dumpsys', 'notification', '--noredact');
   shot('3-game');
 
   // ---- lock the phone ----
+  await page.evaluate(() => { setInterval(() => console.log(`beat ${document.visibilityState}`), 2000); });
   adb('shell', 'input', 'keyevent', '223');
   const lockedAt = Date.now();
   await until('game shown as a notification', () => notes().includes('Zone shrinks in'));
   ok('the match notification updates while locked');
-  while (Date.now() - lockedAt < LOCKED_MS) { spot.lat += 0.0000015; await wait(1000); }
+  while (Date.now() - lockedAt < LOCKED_MS) {
+    spot.lat += 0.0000015;
+    await wait(1000);
+    const quiet = Date.now() - Math.max(lockedAt, fixes.at(-1).at);
+    assert(quiet < 30_000, `no position for 30 s, ${Math.round((Date.now() - lockedAt) / 1000)} s after locking (connected: ${me.connected})`);
+  }
   const seen = fixes.filter((f) => f.at > lockedAt);
   let gap = 0, prev = lockedAt;
-  for (const f of seen) { gap = Math.max(gap, f.at - prev); prev = f.at; }
+  for (const f of [...seen, { at: Date.now() }]) { gap = Math.max(gap, f.at - prev); prev = f.at; }
   console.log(`   ${seen.length} positions in ${Math.round((Date.now() - lockedAt) / 1000)} s locked, longest gap ${(gap / 1000).toFixed(1)} s`);
   assert(gap < 12_000, 'GPS stopped while the phone was locked');
   assert(Math.abs(fixes.at(-1).lat - spot.lat) < 5e-4, 'the last position is old');
@@ -127,6 +133,9 @@ const notes = () => adb('shell', 'dumpsys', 'notification', '--noredact');
   process.exit(0);
 })().catch((e) => {
   console.error('FAILED:', e);
-  try { shot('failed'); fs.writeFileSync(path.join(OUT, 'logcat.txt'), adb('logcat', '-d')); fs.writeFileSync(path.join(OUT, 'notes.txt'), notes()); } catch { /* emulator gone */ }
+  try { shot('failed'); fs.writeFileSync(path.join(OUT, 'logcat.txt'), adb('logcat', '-d')); for (const what of ['notification', 'location', 'deviceidle', 'power', `activity services ${APP}`, 'activity processes']) {
+      fs.writeFileSync(path.join(OUT, `${what.replace(/ /g, '-')}.txt`), adb('shell', 'dumpsys', ...what.split(' ')));
+    }
+  } catch { /* emulator gone */ }
   process.exit(1);
 });

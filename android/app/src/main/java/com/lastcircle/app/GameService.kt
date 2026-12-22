@@ -37,6 +37,7 @@ class GameService : Service() {
         override fun onLocationResult(result: LocationResult) {
             val fix = result.lastLocation ?: return
             Session.lastFix = fix
+            if (BuildConfig.DEBUG) android.util.Log.d("LastCircle", "fix ${fix.latitude} to page: ${Session.onFix != null}")
             Session.onFix?.invoke(fix)
         }
     }
